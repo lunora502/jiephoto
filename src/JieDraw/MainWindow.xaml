@@ -250,7 +250,7 @@
                                 Content="&#xE8C8;" Click="Copy_Click" ToolTip="复制：有选中=选中笔迹，无选中=整画布 PNG (Ctrl+C)"
                                 AutomationProperties.AutomationId="btnCopy" />
                         <Button Style="{StaticResource Btn}" FontFamily="Segoe MDL2 Assets" FontSize="12"
-                                Content="&#xE77F;" Click="Paste_Click" Margin="2,0,0,0" ToolTip="粘贴笔迹 (Ctrl+V)"
+                                Content="&#xE77F;" Click="Paste_Click" Margin="2,0,0,0" ToolTip="粘贴图片或笔迹 (Ctrl+V)"
                                 AutomationProperties.AutomationId="btnPaste" />
                         <Button Style="{StaticResource Btn}" Content="保存 PNG" Click="Save_Click" Margin="6,0,0,0"
                                 ToolTip="保存到 图片\JieDraw (Ctrl+S)"

@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -42,21 +43,26 @@ public partial class MainWindow : Window
     private bool _clickTracking;   // 点选按下跟踪中
     private Point _pressPoint;     // 按下位置（画布 DIP 坐标）
 
-    // 撤销/重做：操作前笔迹快照栈（InkCanvas 无内建 Undo/Redo 公开方法）。
+    // 撤销/重做：统一画布快照栈（同时覆盖笔迹 + 粘贴/截图图片的位置与尺寸）。
     // 两项加固：
-    // 1) _restoring 防重入：还原快照替换 Strokes 集合期间触发的事件不再入栈
+    // 1) _restoring 防重入：还原快照替换 Strokes/Children 期间触发的事件不再入栈
     // 2) 300ms 静默期合并：橡皮分割一条笔迹会产生一串事件，按"变更前"状态合并为一个撤销单元
-    private readonly Stack<StrokeCollection> _undoStack = new();
-    private readonly Stack<StrokeCollection> _redoStack = new();
+    private sealed record ImageEntry(BitmapSource Source, double Left, double Top, double Width, double Height);
+    private sealed record CanvasSnapshot(StrokeCollection Strokes, List<ImageEntry> Images);
+    private sealed record DraftImageMeta(string File, double Left, double Top, double Width, double Height);
+
+    private readonly Stack<CanvasSnapshot> _undoStack = new();
+    private readonly Stack<CanvasSnapshot> _redoStack = new();
     private const int MaxUndoDepth = 500;
     private bool _restoring;
     private bool _draftDirty;
-    private StrokeCollection? _burstBase;
+    private CanvasSnapshot? _burstBase;
+    private CanvasSnapshot? _transformBase;
     private readonly DispatcherTimer _burstTimer;
-    private readonly DispatcherTimer _draftTimer; // 笔迹变更后 2.5s 自动存草稿（防崩溃丢墨迹）
+    private readonly DispatcherTimer _draftTimer; // 笔迹/图片变更后 2.5s 自动存草稿（防崩溃丢内容）
     /// <summary>上一稳定状态（上次突发提交/还原后的画布快照）＝ 本次突发的"变更前"基线。
     /// 不从事件参数反推（e.Added 实例与集合元素不一致，Remove 会静默失效导致基线错位）。</summary>
-    private StrokeCollection _lastStable = new StrokeCollection();
+    private CanvasSnapshot _lastStable = new(new StrokeCollection(), new List<ImageEntry>());
 
     public MainWindow(AppSettings settings)
     {
@@ -78,8 +84,10 @@ public partial class MainWindow : Window
         // RestoreDraft 的 Add 会触发 StrokesChanged → OnStrokesChanged 用到 _burstTimer
         HookStrokesChanged();
         RestoreDraft();
-        Ink.SelectionMoved += (_, _) => ScheduleDraftSave();
-        Ink.SelectionResized += (_, _) => ScheduleDraftSave();
+        Ink.SelectionMoving += (_, _) => CaptureTransformBase();
+        Ink.SelectionResizing += (_, _) => CaptureTransformBase();
+        Ink.SelectionMoved += (_, _) => CommitTransform();
+        Ink.SelectionResized += (_, _) => CommitTransform();
 
         // 框选/点选：接管 InkCanvas 预览鼠标事件（选择模式下内建套索会抢先）
         Ink.PreviewMouseLeftButtonDown += Ink_PreviewMouseLeftButtonDown;
@@ -103,6 +111,52 @@ public partial class MainWindow : Window
 
     private void HookStrokesChanged() => Ink.Strokes.StrokesChanged += OnStrokesChanged;
 
+    private List<ImageEntry> SnapshotImages()
+    {
+        var list = new List<ImageEntry>();
+        foreach (var child in Ink.Children.OfType<System.Windows.Controls.Image>())
+        {
+            if (child.Source is not BitmapSource bs) continue;
+            var r = GetElementRect(child);
+            if (r.Width > 0 && r.Height > 0)
+                list.Add(new ImageEntry(bs, r.Left, r.Top, r.Width, r.Height));
+        }
+        return list;
+    }
+
+    private CanvasSnapshot CaptureSnapshot() => new(Ink.Strokes.Clone(), SnapshotImages());
+
+    private void PushUndoSnapshot(CanvasSnapshot before, string reason)
+    {
+        AppLog.Log($"undo push {reason} (strokes={before.Strokes.Count}, images={before.Images.Count}) depth={_undoStack.Count + 1}");
+        _undoStack.Push(before);
+        if (_undoStack.Count > MaxUndoDepth) TrimUndo();
+        _redoStack.Clear();
+    }
+
+    private void CaptureTransformBase()
+    {
+        if (_restoring || _transformBase is not null) return;
+        CommitBurst();
+        _transformBase = CaptureSnapshot();
+    }
+
+    private void CommitTransform()
+    {
+        if (_restoring)
+        {
+            _transformBase = null;
+            return;
+        }
+        if (_transformBase is not null)
+        {
+            PushUndoSnapshot(_transformBase, "transform");
+            _transformBase = null;
+        }
+        _lastStable = CaptureSnapshot();
+        ScheduleDraftSave();
+    }
+
     private void OnStrokesChanged(object? sender, StrokeCollectionChangedEventArgs e)
     {
         if (e.Added.Count == 0 && e.Removed.Count == 0) return;
@@ -121,16 +175,13 @@ public partial class MainWindow : Window
         CommitBurst();
     }
 
-    /// <summary>提交当前事件串（撤销前也会调用，保证最新操作可立即撤销）。</summary>
+    /// <summary>提交当前事件串（撤销/非墨迹变更前也会调用，保证最新操作可立即撤销）。</summary>
     private void CommitBurst()
     {
         if (_burstBase is null) return;
-        AppLog.Log($"undo push burst (strokes={_burstBase.Count}) depth={_undoStack.Count + 1}");
-        _undoStack.Push(_burstBase);
-        if (_undoStack.Count > MaxUndoDepth) TrimUndo();
-        _redoStack.Clear();
+        PushUndoSnapshot(_burstBase, "burst");
         _burstBase = null;
-        _lastStable = Ink.Strokes.Clone(); // 突发结束，刷新稳定态基线
+        _lastStable = CaptureSnapshot(); // 突发结束，刷新稳定态基线
     }
 
     private void TrimUndo()
@@ -140,15 +191,21 @@ public partial class MainWindow : Window
         foreach (var s in keep) _undoStack.Push(s);
     }
 
-    private void ApplySnapshot(StrokeCollection snapshot)
+    private void ApplySnapshot(CanvasSnapshot snapshot)
     {
         _restoring = true;
         try
         {
-            var restored = new StrokeCollection(snapshot); // 整体替换不重复入栈（有 _restoring 双保险）
+            Ink.Select(new StrokeCollection(), Array.Empty<UIElement>());
+            var restored = snapshot.Strokes.Clone();       // 深拷贝笔迹，防止后续移动修改栈内副本
             restored.StrokesChanged += OnStrokesChanged;   // 换了集合实例，事件需重挂
             Ink.Strokes = restored;
-            _lastStable = restored.Clone();                // 还原也是一种稳定态，刷新基线
+
+            Ink.Children.Clear();
+            foreach (var entry in snapshot.Images)
+                Ink.Children.Add(CreateCanvasImage(entry.Source, entry.Left, entry.Top, entry.Width, entry.Height));
+
+            _lastStable = CaptureSnapshot();               // 还原也是一种稳定态，刷新基线
         }
         finally
         {
@@ -156,8 +213,8 @@ public partial class MainWindow : Window
         }
     }
 
-    private void Undo() { CommitBurst(); DoUndo(); ScheduleDraftSave(); }
-    private void Redo() { CommitBurst(); DoRedo(); ScheduleDraftSave(); }
+    private void Undo() { _transformBase = null; CommitBurst(); DoUndo(); ScheduleDraftSave(); }
+    private void Redo() { _transformBase = null; CommitBurst(); DoRedo(); ScheduleDraftSave(); }
 
     private void ScheduleDraftSave()
     {
@@ -169,18 +226,18 @@ public partial class MainWindow : Window
     private void DoUndo()
     {
         if (_undoStack.Count == 0) { AppLog.Log("undo: empty stack"); return; }
-        _redoStack.Push(Ink.Strokes.Clone());
+        _redoStack.Push(CaptureSnapshot());
         var snap = _undoStack.Pop();
-        AppLog.Log($"undo: apply {snap.Count} strokes (total now {Ink.Strokes.Count})");
+        AppLog.Log($"undo: apply {snap.Strokes.Count} strokes, {snap.Images.Count} images");
         ApplySnapshot(snap);
     }
 
     private void DoRedo()
     {
         if (_redoStack.Count == 0) { AppLog.Log("redo: empty stack"); return; }
-        _undoStack.Push(Ink.Strokes.Clone());
+        _undoStack.Push(CaptureSnapshot());
         var snap = _redoStack.Pop();
-        AppLog.Log($"redo: apply {snap.Count} strokes");
+        AppLog.Log($"redo: apply {snap.Strokes.Count} strokes, {snap.Images.Count} images");
         ApplySnapshot(snap);
     }
 
@@ -316,8 +373,10 @@ public partial class MainWindow : Window
     // ---------- 草稿持久化 ----------
 
     private static string DraftPath => Path.Combine(SettingsStore.Dir, "draft.isf");
+    private static string DraftImagesMetaPath => Path.Combine(SettingsStore.Dir, "draft-images.json");
+    private static string DraftImagesDir => Path.Combine(SettingsStore.Dir, "draft-images");
 
-    /// <summary>收起/退出时把笔迹序列化到 draft.isf，下次启动自动恢复（"随手记"不断线）。</summary>
+    /// <summary>收起/退出时把笔迹与画布图片序列化到草稿目录，下次启动自动恢复（"随手记"不断线）。</summary>
     private void SaveDraft()
     {
         if (!_draftDirty) return;
@@ -326,6 +385,7 @@ public partial class MainWindow : Window
         {
             Directory.CreateDirectory(SettingsStore.Dir);
             using (var fs = File.Create(DraftPath)) Ink.Strokes.Save(fs);
+            SaveDraftImages();
             _draftDirty = false;
         }
         catch (Exception ex)
@@ -334,22 +394,87 @@ public partial class MainWindow : Window
         }
     }
 
+    private void SaveDraftImages()
+    {
+        var images = SnapshotImages();
+        if (images.Count == 0)
+        {
+            if (File.Exists(DraftImagesMetaPath)) File.Delete(DraftImagesMetaPath);
+            if (Directory.Exists(DraftImagesDir)) Directory.Delete(DraftImagesDir, true);
+            return;
+        }
+
+        Directory.CreateDirectory(DraftImagesDir);
+        var metas = new List<DraftImageMeta>(images.Count);
+        var keepFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < images.Count; i++)
+        {
+            var entry = images[i];
+            var fileName = $"img_{i}.png";
+            var fullPath = Path.Combine(DraftImagesDir, fileName);
+            var enc = new PngBitmapEncoder();
+            enc.Frames.Add(BitmapFrame.Create(entry.Source));
+            using (var fs = File.Create(fullPath)) enc.Save(fs);
+            keepFiles.Add(fileName);
+            metas.Add(new DraftImageMeta(fileName, entry.Left, entry.Top, entry.Width, entry.Height));
+        }
+
+        foreach (var f in Directory.GetFiles(DraftImagesDir))
+        {
+            if (!keepFiles.Contains(Path.GetFileName(f)))
+                try { File.Delete(f); } catch { }
+        }
+        File.WriteAllText(DraftImagesMetaPath, JsonSerializer.Serialize(metas));
+    }
+
     private void RestoreDraft()
     {
+        _restoring = true;
         try
         {
-            if (!File.Exists(DraftPath)) return;
-            using var fs = File.OpenRead(DraftPath);
-            var sc = new StrokeCollection(fs);
-            if (sc.Count == 0) return;
-            Ink.Strokes.Add(sc);
+            int imgCount = 0;
+            if (File.Exists(DraftImagesMetaPath))
+            {
+                var metas = JsonSerializer.Deserialize<List<DraftImageMeta>>(File.ReadAllText(DraftImagesMetaPath));
+                if (metas is not null)
+                {
+                    foreach (var m in metas)
+                    {
+                        var path = Path.Combine(DraftImagesDir, m.File);
+                        if (!File.Exists(path)) continue;
+                        var bs = ClipboardImageHelper.TryLoadFromFile(path);
+                        if (bs is null) continue;
+                        Ink.Children.Add(CreateCanvasImage(bs, m.Left, m.Top, m.Width, m.Height));
+                        imgCount++;
+                    }
+                }
+            }
+
+            int strokeCount = 0;
+            if (File.Exists(DraftPath))
+            {
+                using var fs = File.OpenRead(DraftPath);
+                var sc = new StrokeCollection(fs);
+                if (sc.Count > 0)
+                {
+                    Ink.Strokes.Add(sc);
+                    strokeCount = sc.Count;
+                }
+            }
+
             _draftTimer.Stop();
             _draftDirty = false;
-            AppLog.Log($"draft restored: {sc.Count} strokes");
+            _lastStable = CaptureSnapshot();
+            if (strokeCount > 0 || imgCount > 0)
+                AppLog.Log($"draft restored: {strokeCount} strokes, {imgCount} images");
         }
         catch (Exception ex)
         {
             AppLog.Log("draft restore failed: " + ex); // 全栈便于定位
+        }
+        finally
+        {
+            _restoring = false;
         }
     }
 
@@ -516,11 +641,15 @@ public partial class MainWindow : Window
             MarqueeRect.Visibility = Visibility.Collapsed;
 
             var rect = new Rect(_pressPoint, p);
-            var hit = new StrokeCollection();
+            var hitStrokes = new StrokeCollection();
             foreach (var s in Ink.Strokes)
-                if (s.GetBounds().IntersectsWith(rect)) hit.Add(s);
-            Ink.Select(hit);
-            Flash(hit.Count > 0 ? $"已框选 {hit.Count} 项（可拖动）" : "未选中笔迹");
+                if (s.GetBounds().IntersectsWith(rect)) hitStrokes.Add(s);
+            var hitElements = new List<UIElement>();
+            foreach (var img in Ink.Children.OfType<System.Windows.Controls.Image>())
+                if (GetElementRect(img).IntersectsWith(rect)) hitElements.Add(img);
+            Ink.Select(hitStrokes, hitElements);
+            int total = hitStrokes.Count + hitElements.Count;
+            Flash(total > 0 ? $"已框选 {total} 项（可拖动/缩放）" : "未选中内容");
         }
         else if (_clickTracking)
         {
@@ -528,13 +657,27 @@ public partial class MainWindow : Window
             Ink.ReleaseMouseCapture();
             var p = e.GetPosition(Ink);
 
-            var clicked = new StrokeCollection();
+            var clickedStrokes = new StrokeCollection();
             foreach (var s in Ink.Strokes)
-                if (IsPointNearStroke(p, s)) clicked.Add(s);
+                if (IsPointNearStroke(p, s)) clickedStrokes.Add(s);
 
-            if (clicked.Count == 0)
+            UIElement? clickedElement = null;
+            if (clickedStrokes.Count == 0)
             {
-                Ink.Select(new StrokeCollection()); // 点空白 → 清除选择
+                // 笔迹位于图片上方，未点中笔迹时倒序命中顶层图片
+                foreach (var img in Ink.Children.OfType<System.Windows.Controls.Image>().Reverse())
+                {
+                    if (GetElementRect(img).Contains(p))
+                    {
+                        clickedElement = img;
+                        break;
+                    }
+                }
+            }
+
+            if (clickedStrokes.Count == 0 && clickedElement is null)
+            {
+                Ink.Select(new StrokeCollection(), Array.Empty<UIElement>()); // 点空白 → 清除选择
                 return;
             }
 
@@ -543,19 +686,30 @@ public partial class MainWindow : Window
             {
                 // Ctrl/Shift+点击：在既有选择中加选/减选。
                 // 注意必须用 Ink.Strokes 的原实例——Clone 出来的实例 Ink.Select() 按引用匹配不上
-                var cur = new StrokeCollection();
-                foreach (var s in Ink.GetSelectedStrokes()) cur.Add(s);
-                foreach (var s in clicked)
+                var curStrokes = new StrokeCollection();
+                foreach (var s in Ink.GetSelectedStrokes()) curStrokes.Add(s);
+                foreach (var s in clickedStrokes)
                 {
-                    if (cur.IndexOf(s) >= 0) cur.Remove(s); else cur.Add(s);
+                    if (curStrokes.IndexOf(s) >= 0) curStrokes.Remove(s); else curStrokes.Add(s);
                 }
-                Ink.Select(cur);
-                Flash($"已选中 {cur.Count} 项");
+
+                var curElements = new List<UIElement>(Ink.GetSelectedElements());
+                if (clickedElement is not null)
+                {
+                    if (curElements.Contains(clickedElement)) curElements.Remove(clickedElement);
+                    else curElements.Add(clickedElement);
+                }
+
+                Ink.Select(curStrokes, curElements);
+                Flash($"已选中 {curStrokes.Count + curElements.Count} 项");
             }
             else
             {
-                Ink.Select(clicked);
-                Flash("已选中 1 项（Ctrl+点击加选）");
+                var els = clickedElement is not null ? new[] { clickedElement } : Array.Empty<UIElement>();
+                Ink.Select(clickedStrokes, els);
+                Flash(clickedElement is not null
+                    ? "已选中图片（可拖动/缩放，Del 删除）"
+                    : "已选中 1 项（Ctrl+点击加选）");
             }
         }
     }
@@ -616,20 +770,46 @@ public partial class MainWindow : Window
         if (Ink.IsMouseCaptured) Ink.ReleaseMouseCapture();
     }
 
-    /// <summary>橡皮状态下点了颜色/粗细/荧光笔 → 回到对应的绘制模式（保持当前笔种）。</summary>
+    /// <summary>回到对应的绘制模式（保持当前笔种，同时退出选择模式避免拦截画笔输入）。</summary>
     private void EnsureInkMode()
     {
+        EndMarquee();
+        _selTool = SelTool.None;
         if (Ink.EditingMode == InkCanvasEditingMode.Ink) return;
         (_mode == DrawMode.Marker ? mMarker : mPen).IsChecked = true;
         Ink.EditingMode = InkCanvasEditingMode.Ink;
+        ApplyDrawingAttributes();
     }
 
+    /// <summary>分级清空：有笔迹时先清笔迹留底图，再点一次清图片（两步均可 Ctrl+Z 撤销）。</summary>
     private void Clear_Click(object sender, RoutedEventArgs e)
     {
-        if (Ink.Strokes.Count == 0) return;
-        Ink.Strokes.Clear(); // StrokesChanged 会压入清空前快照 → 清空可撤销
+        CommitBurst();
+        var hasStrokes = Ink.Strokes.Count > 0;
+        var hasImages = Ink.Children.OfType<System.Windows.Controls.Image>().Any();
+        if (!hasStrokes && !hasImages) return;
+
+        var before = CaptureSnapshot();
+        _restoring = true;
+        try
+        {
+            Ink.Select(new StrokeCollection(), Array.Empty<UIElement>());
+            if (hasStrokes)
+                Ink.Strokes.Clear();
+            else
+                Ink.Children.Clear();
+        }
+        finally
+        {
+            _restoring = false;
+        }
+
+        PushUndoSnapshot(before, hasStrokes ? "clear-strokes" : "clear-images");
+        _lastStable = CaptureSnapshot();
         ScheduleDraftSave();
-        Flash("已清空");
+        Flash(hasStrokes
+            ? (hasImages ? "已清空笔迹（再点一次清空图片，Ctrl+Z 撤销）" : "已清空")
+            : "已清空图片（Ctrl+Z 撤销）");
     }
 
     private void Hide_Click(object sender, RoutedEventArgs e) => HideCanvas();
@@ -709,39 +889,93 @@ public partial class MainWindow : Window
         }
     }
 
+    /// <summary>创建按 InkCanvas 坐标定位的图片子元素（InkCanvas 原生支持选择/拖动/8向缩放）。</summary>
+    private static System.Windows.Controls.Image CreateCanvasImage(
+        BitmapSource bs, double left, double top, double width, double height)
+    {
+        var img = new System.Windows.Controls.Image
+        {
+            Source = bs,
+            Width = width,
+            Height = height,
+            Stretch = Stretch.Fill
+        };
+        InkCanvas.SetLeft(img, left);
+        InkCanvas.SetTop(img, top);
+        return img;
+    }
+
+    /// <summary>统一读取图片子元素在 InkCanvas 中的 DIP 矩形（用于导出、框选、点选、快照）。</summary>
+    private static Rect GetElementRect(System.Windows.Controls.Image img)
+    {
+        var left = InkCanvas.GetLeft(img);
+        if (double.IsNaN(left)) left = 0;
+        var top = InkCanvas.GetTop(img);
+        if (double.IsNaN(top)) top = 0;
+        var width = !double.IsNaN(img.Width) && img.Width > 0 ? img.Width : img.ActualWidth;
+        var height = !double.IsNaN(img.Height) && img.Height > 0 ? img.Height : img.ActualHeight;
+        return new Rect(left, top, Math.Max(0, width), Math.Max(0, height));
+    }
+
+    /// <summary>将一张或多张图片按比例缩放放入画布中央，纳入撤销栈并切回画笔直接手绘。</summary>
+    private void AddImagesToCanvas(IReadOnlyList<BitmapSource> bitmaps, string logTag, string flashMsg)
+    {
+        if (bitmaps.Count == 0) return;
+
+        CommitBurst();
+        var before = CaptureSnapshot();
+        var canvasW = Ink.ActualWidth > 1 ? Ink.ActualWidth : Math.Max(1, Width);
+        var canvasH = Ink.ActualHeight > 1 ? Ink.ActualHeight : Math.Max(1, Height - 80);
+
+        foreach (var bs in bitmaps)
+        {
+            var rawW = bs.PixelWidth > 0 ? (double)bs.PixelWidth : bs.Width;
+            var rawH = bs.PixelHeight > 0 ? (double)bs.PixelHeight : bs.Height;
+            if (rawW < 5 || rawH < 5) continue;
+
+            var scale = Math.Min(canvasW / rawW, canvasH / rawH);
+            if (scale > 1) scale = 1;
+            var w = Math.Max(1, rawW * scale);
+            var h = Math.Max(1, rawH * scale);
+            var left = Math.Max(0, (canvasW - w) / 2);
+            var top = Math.Max(0, (canvasH - h) / 2);
+
+            // 连续粘贴多张图片时错开位置，避免完全重叠
+            for (int step = 0; step < 8; step++)
+            {
+                bool overlaps = false;
+                foreach (var existing in Ink.Children.OfType<System.Windows.Controls.Image>())
+                {
+                    var er = GetElementRect(existing);
+                    if (Math.Abs(er.Left - left) < 6 && Math.Abs(er.Top - top) < 6)
+                    {
+                        overlaps = true;
+                        break;
+                    }
+                }
+                if (!overlaps) break;
+                left = Math.Min(Math.Max(0, canvasW - w), left + 24);
+                top = Math.Min(Math.Max(0, canvasH - h), top + 24);
+            }
+
+            Ink.Children.Add(CreateCanvasImage(bs, left, top, w, h));
+            AppLog.Log($"{logTag}: image on canvas {w:F0}x{h:F0} at {left:F0},{top:F0}");
+        }
+
+        PushUndoSnapshot(before, logTag);
+        _lastStable = CaptureSnapshot();
+        ScheduleDraftSave();
+        Ink.Select(new StrokeCollection(), Array.Empty<UIElement>());
+        EnsureInkMode();
+        Flash(flashMsg);
+    }
+
     /// <summary>截图按比例缩放放入画布中央（InkCanvas 子元素在墨迹下层，标注覆盖其上）。</summary>
     private void AddScreenshotToCanvas(System.Drawing.Bitmap bmp)
     {
-        var hBmp = bmp.GetHbitmap();
-        try
-        {
-            var bs = Imaging.CreateBitmapSourceFromHBitmap(
-                hBmp, IntPtr.Zero, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions());
-            bs.Freeze();
-            double scale = Math.Min(Ink.ActualWidth / bs.Width, Ink.ActualHeight / bs.Height);
-            if (scale > 1) scale = 1;
-            var img = new System.Windows.Controls.Image
-            {
-                Source = bs,
-                Width = bs.Width * scale,
-                Height = bs.Height * scale
-            };
-            Ink.Children.Add(img);
-            var left = Math.Max(0, (Ink.ActualWidth - img.Width) / 2);
-            var top = Math.Max(0, (Ink.ActualHeight - img.Height) / 2);
-            System.Windows.Controls.Canvas.SetLeft(img, left);
-            System.Windows.Controls.Canvas.SetTop(img, top);
-            AppLog.Log($"screenshot: image on canvas {img.Width:F0}x{img.Height:F0} at {left:F0},{top:F0}");
-            Flash("截图已放入画布，可直接在上方标注；保存 PNG 会包含截图");
-        }
-        finally
-        {
-            DeleteObject(hBmp); // CreateBitmapSourceFromHBitmap 已复制像素，立即释放防 GDI 泄漏
-        }
+        var bs = ClipboardImageHelper.FromDrawingBitmap(bmp);
+        AddImagesToCanvas(new[] { bs }, "screenshot", "截图已放入画布，可直接手绘；选择工具可拖动/缩放");
     }
-
-    [DllImport("gdi32.dll")]
-    private static extern bool DeleteObject(IntPtr hObject);
 
     // ---------- 设置 ----------
 
@@ -828,10 +1062,12 @@ public partial class MainWindow : Window
 
     private void Paste_Click(object sender, RoutedEventArgs e) => PasteFromClipboard();
 
-    /// <summary>复制：有框选时只复制选中笔迹（矢量 ISF，可粘贴回画布），否则复制整画布白底 PNG。</summary>
+    /// <summary>复制：仅选中笔迹=矢量 ISF；仅选中单张图片=该图位图；其余/无选中=整画布 PNG。</summary>
     private void DoCopy()
     {
-        if (Ink.GetSelectedStrokes().Count > 0)
+        var selStrokes = Ink.GetSelectedStrokes();
+        var selElements = Ink.GetSelectedElements();
+        if (selStrokes.Count > 0 && selElements.Count == 0)
         {
             try
             {
@@ -844,16 +1080,29 @@ public partial class MainWindow : Window
                 AppLog.Log("copy strokes failed: " + ex);
             }
         }
-        CopyToClipboard(); // 无选中 → 整画布 PNG
+        else if (selStrokes.Count == 0 && selElements.Count == 1
+                 && selElements[0] is System.Windows.Controls.Image img
+                 && img.Source is BitmapSource bs)
+        {
+            CopyBitmapToClipboard(bs, "已复制选中的图片");
+            return;
+        }
+        CopyToClipboard(); // 无选中或混合选中 → 整画布 PNG
     }
 
-    /// <summary>粘贴：ISF 笔迹（本应用复制的）→ 画布中央可拖动；系统图片 → 底图入画布标注。</summary>
-    private void PasteFromClipboard()
+    private bool _pasteBusy;
+
+    /// <summary>粘贴：精确识别 ISF 笔迹回画布可拖动；否则解析剪贴板图片（PNG 流/位图/文件）入画布并切回画笔直接手绘。</summary>
+    private async void PasteFromClipboard()
     {
+        if (_pasteBusy) return;
+        _pasteBusy = true;
         try
         {
-            if (Ink.CanPaste())
+            // 精确检查 ISF 格式，防止浏览器/聊天软件复制图片时附带的文本/XAML 被 Ink.CanPaste() 截胡
+            if (ClipboardImageHelper.ContainsInkSerializedFormat() && Ink.CanPaste())
             {
+                CommitBurst();
                 var before = new HashSet<System.Windows.Ink.Stroke>(Ink.Strokes);
                 Ink.Paste(new Point(
                     Math.Max(0, Ink.ActualWidth / 2 - 120),
@@ -870,35 +1119,27 @@ public partial class MainWindow : Window
                 return;
             }
 
-            // 系统图片（截图工具/浏览器复制的位图）→ 底图入画布
-            if (Clipboard.ContainsImage())
+            // 多源图片粘贴（原生 PNG 流 / 系统位图 / 复制的图片文件）
+            var read = await ClipboardImageHelper.TryGetImagesAsync();
+            if (read.Images.Count > 0)
             {
-                var bs = Clipboard.GetImage();
-                if (bs is null) { Flash("剪贴板图片读取失败"); return; }
-                bs.Freeze();
-                if (bs.Width < 5 || bs.Height < 5) { Flash("剪贴板图片尺寸无效"); return; }
-                double scale = Math.Min(Ink.ActualWidth / bs.Width, Ink.ActualHeight / bs.Height);
-                if (scale > 1) scale = 1;
-                var img = new System.Windows.Controls.Image
-                {
-                    Source = bs,
-                    Width = bs.Width * scale,
-                    Height = bs.Height * scale
-                };
-                Ink.Children.Add(img);
-                System.Windows.Controls.Canvas.SetLeft(img, Math.Max(0, (Ink.ActualWidth - img.Width) / 2));
-                System.Windows.Controls.Canvas.SetTop(img, Math.Max(0, (Ink.ActualHeight - img.Height) / 2));
-                AppLog.Log($"paste: image {bs.Width:F0}x{bs.Height:F0} -> canvas");
-                Flash("已粘贴图片，可直接在上方标注");
+                var msg = read.Images.Count == 1
+                    ? "已粘贴图片，可直接手绘；选择工具可拖动/缩放"
+                    : $"已粘贴 {read.Images.Count} 张图片，可直接手绘；选择工具可拖动/缩放";
+                AddImagesToCanvas(read.Images, "paste", msg);
                 return;
             }
 
-            Flash("剪贴板没有可粘贴的内容");
+            Flash(read.ClipboardBusy ? "剪贴板正被占用，请稍后重试" : "剪贴板没有可粘贴的图片或笔迹");
         }
         catch (Exception ex)
         {
             AppLog.Log("paste failed: " + ex);
             Flash("粘贴失败");
+        }
+        finally
+        {
+            _pasteBusy = false;
         }
     }
 
@@ -957,18 +1198,41 @@ public partial class MainWindow : Window
             PasteFromClipboard();
             e.Handled = true;
         }
-        else if (e.Key == Key.Delete && Ink.GetSelectedStrokes().Count > 0)
+        else if (e.Key == Key.Delete
+                 && (Ink.GetSelectedStrokes().Count > 0 || Ink.GetSelectedElements().Count > 0))
         {
-            var sel = Ink.GetSelectedStrokes();
-            foreach (var s in sel) Ink.Strokes.Remove(s); // StrokesChanged 入撤销栈，可 Ctrl+Z
-            Flash($"已删除 {sel.Count} 项（Ctrl+Z 撤销）");
+            CommitBurst();
+            var before = CaptureSnapshot();
+            var selStrokes = Ink.GetSelectedStrokes().ToList();
+            var selElements = Ink.GetSelectedElements().ToList();
+            int count = selStrokes.Count + selElements.Count;
+
+            _restoring = true;
+            try
+            {
+                Ink.Select(new StrokeCollection(), Array.Empty<UIElement>());
+                foreach (var s in selStrokes) Ink.Strokes.Remove(s);
+                foreach (var el in selElements) Ink.Children.Remove(el);
+            }
+            finally
+            {
+                _restoring = false;
+            }
+
+            PushUndoSnapshot(before, "delete");
+            _lastStable = CaptureSnapshot();
+            ScheduleDraftSave();
+            Flash($"已删除 {count} 项（Ctrl+Z 撤销）");
             e.Handled = true;
         }
         else if (e.Key == Key.A && Keyboard.Modifiers == ModifierKeys.Control)
         {
-            Ink.Select(Ink.Strokes);
-            if (Ink.EditingMode != InkCanvasEditingMode.Select) ApplyMode("lasso"); // 非选择模式 → 切到套索呈现选区
-            Flash($"已全选 {Ink.Strokes.Count} 项（Del 删除）");
+            var elements = Ink.Children.OfType<UIElement>().ToList();
+            Ink.Select(Ink.Strokes, elements);
+            int total = Ink.Strokes.Count + elements.Count;
+            if (total > 0 && Ink.EditingMode != InkCanvasEditingMode.Select)
+                ApplyMode("lasso"); // 非选择模式 → 切到套索呈现选区
+            Flash($"已全选 {total} 项（Del 删除）");
             e.Handled = true;
         }
         else if (Keyboard.Modifiers == ModifierKeys.Control)
@@ -1007,11 +1271,12 @@ public partial class MainWindow : Window
                     new Rect(0, 0, Ink.ActualWidth, Ink.ActualHeight));
             foreach (var child in Ink.Children.OfType<System.Windows.Controls.Image>())
             {
-                if (child.Source is BitmapSource bs && !double.IsNaN(System.Windows.Controls.Canvas.GetLeft(child)))
-                    dc.DrawImage(bs, new Rect(
-                        System.Windows.Controls.Canvas.GetLeft(child),
-                        System.Windows.Controls.Canvas.GetTop(child),
-                        child.Width, child.Height));
+                if (child.Source is BitmapSource bs)
+                {
+                    var rect = GetElementRect(child);
+                    if (rect.Width > 0 && rect.Height > 0)
+                        dc.DrawImage(bs, rect);
+                }
             }
             foreach (var s in Ink.Strokes)
                 s.Draw(dc, s.DrawingAttributes);
@@ -1043,22 +1308,26 @@ public partial class MainWindow : Window
 
     private bool _clipboardBusy;
 
-    /// <summary>异步复制：剪贴板被占用时退避重试，不阻塞 UI 线程（锁屏下 OpenClipboard 必失败，重试后提示）。</summary>
-    private async void CopyToClipboard()
+    /// <summary>异步复制整画布：剪贴板被占用时退避重试，不阻塞 UI 线程（锁屏下 OpenClipboard 必失败，重试后提示）。</summary>
+    private void CopyToClipboard()
+    {
+        var rtb = RenderCanvas();
+        if (rtb is null) { Flash("画布尚未就绪"); return; }
+        CopyBitmapToClipboard(rtb, "已复制到剪贴板");
+    }
+
+    private async void CopyBitmapToClipboard(BitmapSource bitmap, string successMsg)
     {
         if (_clipboardBusy) return;
         _clipboardBusy = true;
         try
         {
-            var rtb = RenderCanvas();
-            if (rtb is null) { Flash("画布尚未就绪"); return; }
-
             for (int attempt = 1; attempt <= 4; attempt++)
             {
                 try
                 {
-                    Clipboard.SetImage(rtb);
-                    Flash("已复制到剪贴板");
+                    Clipboard.SetImage(bitmap);
+                    Flash(successMsg);
                     return;
                 }
                 catch (COMException ex) when (attempt < 4)
