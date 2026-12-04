@@ -10,6 +10,7 @@
         ResizeMode="CanResize"
         ShowActivated="False"
         ShowInTaskbar="False"
+        AllowDrop="True"
         Background="#FFFFFF">
 
     <!-- 无边框但仍可缩放：四周 8px 热区 -->
@@ -40,11 +41,45 @@
             </ControlTemplate.Triggers>
         </ControlTemplate>
 
+        <!-- 单选芯片（粗细/模式）。VerticalAlignment=Center：第二行被两行色板撑高后，芯片保持自身高度居中而非拉伸 -->
         <Style x:Key="Chip" TargetType="RadioButton">
             <Setter Property="Template" Value="{StaticResource ChipTpl}" />
             <Setter Property="Cursor" Value="Hand" />
             <Setter Property="Focusable" Value="False" />
+            <Setter Property="VerticalAlignment" Value="Center" />
         </Style>
+
+        <!-- 色板色块（2 行 × 9 列的小圆点）：18×18 点击区，选中态用蓝色外环标识 -->
+        <ControlTemplate x:Key="SwatchTpl" TargetType="RadioButton">
+            <Border x:Name="bd" Width="18" Height="18" Background="Transparent" CornerRadius="9"
+                    BorderBrush="Transparent" BorderThickness="1">
+                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+            </Border>
+            <ControlTemplate.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter TargetName="bd" Property="Background" Value="#3A3D42" />
+                </Trigger>
+                <Trigger Property="IsChecked" Value="True">
+                    <Setter TargetName="bd" Property="BorderBrush" Value="#8AB4F8" />
+                </Trigger>
+            </ControlTemplate.Triggers>
+        </ControlTemplate>
+
+        <Style x:Key="Swatch" TargetType="RadioButton">
+            <Setter Property="Template" Value="{StaticResource SwatchTpl}" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Focusable" Value="False" />
+        </Style>
+
+        <!-- 自定义取色格的彩虹描边（标识"这一格是自定义色"） -->
+        <LinearGradientBrush x:Key="Rainbow" StartPoint="0,0" EndPoint="1,1">
+            <GradientStop Color="#E5484D" Offset="0" />
+            <GradientStop Color="#F59E0B" Offset="0.2" />
+            <GradientStop Color="#84CC16" Offset="0.4" />
+            <GradientStop Color="#3B82F6" Offset="0.6" />
+            <GradientStop Color="#8B5CF6" Offset="0.8" />
+            <GradientStop Color="#EC4899" Offset="1" />
+        </LinearGradientBrush>
 
         <!-- 普通按钮（撤销/重做/清空/复制/保存/收起） -->
         <ControlTemplate x:Key="BtnTpl" TargetType="Button">
@@ -70,6 +105,7 @@
             <Setter Property="FontSize" Value="13" />
             <Setter Property="Cursor" Value="Hand" />
             <Setter Property="Focusable" Value="False" />
+            <Setter Property="VerticalAlignment" Value="Center" />
         </Style>
 
         <!-- 置顶等开关型按钮：选中态用蓝色高亮 -->
@@ -119,18 +155,50 @@
                 <StackPanel>
                     <DockPanel Margin="10,5,8,4">
                         <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                            <!-- 快捷几何图形（与下行模式同属 GroupName=mode；按住 Shift 约束 45°/正方/正圆） -->
+                            <RadioButton x:Name="mShapeLine" Style="{StaticResource Chip}" Tag="shape_line" GroupName="mode"
+                                         Click="Mode_Click" ToolTip="直线 (Ctrl+7，按住 Shift 吸附 45°)"
+                                         AutomationProperties.AutomationId="mShapeLine">
+                                <Path Data="M 1,11 L 11,1" Stroke="#E8EAED" StrokeThickness="1.5"
+                                      StrokeStartLineCap="Round" StrokeEndLineCap="Round" Width="12" Height="12" />
+                            </RadioButton>
+                            <RadioButton x:Name="mShapeArrow" Style="{StaticResource Chip}" Tag="shape_arrow" GroupName="mode"
+                                         Click="Mode_Click" Margin="1,0,0,0" ToolTip="箭头 (Ctrl+8，按住 Shift 吸附 45°)"
+                                         AutomationProperties.AutomationId="mShapeArrow">
+                                <Path Data="M 1,11 L 11,1 M 5,1 L 11,1 L 11,7" Stroke="#E8EAED" StrokeThickness="1.5"
+                                      StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" Width="12" Height="12" />
+                            </RadioButton>
+                            <RadioButton x:Name="mShapeRect" Style="{StaticResource Chip}" Tag="shape_rect" GroupName="mode"
+                                         Click="Mode_Click" Margin="1,0,0,0" ToolTip="矩形 (Ctrl+9，按住 Shift 画正方形)"
+                                         AutomationProperties.AutomationId="mShapeRect">
+                                <Path Data="M 1.5,2.5 L 10.5,2.5 L 10.5,9.5 L 1.5,9.5 Z" Stroke="#E8EAED" StrokeThickness="1.4"
+                                      StrokeLineJoin="Round" Width="12" Height="12" />
+                            </RadioButton>
+                            <RadioButton x:Name="mShapeEllipse" Style="{StaticResource Chip}" Tag="shape_ellipse" GroupName="mode"
+                                         Click="Mode_Click" Margin="1,0,0,0" ToolTip="椭圆 (Ctrl+0，按住 Shift 画正圆)"
+                                         AutomationProperties.AutomationId="mShapeEllipse">
+                                <Ellipse Width="11" Height="9" Stroke="#E8EAED" StrokeThickness="1.4" />
+                            </RadioButton>
+
+                            <Button x:Name="btnBg" Style="{StaticResource Btn}" FontFamily="Segoe MDL2 Assets" FontSize="12"
+                                    Content="&#xE80A;" Click="CycleBg_Click" Margin="4,0,0,0"
+                                    ToolTip="切换画布底纹：白底 / 方格 / 点阵 / 深色黑板"
+                                    AutomationProperties.AutomationId="btnBg" />
+
+                            <Border Width="1" Height="22" Background="#3C4043" Margin="6,0" />
+
                             <!-- 编辑历史 -->
-                            <Button Style="{StaticResource Btn}" FontFamily="Segoe MDL2 Assets" FontSize="12"
+                            <Button x:Name="btnUndo" Style="{StaticResource Btn}" FontFamily="Segoe MDL2 Assets" FontSize="12"
                                     Content="&#xE7A7;" Click="Undo_Click" ToolTip="撤销 (Ctrl+Z)"
                                     AutomationProperties.AutomationId="btnUndo" />
-                            <Button Style="{StaticResource Btn}" FontFamily="Segoe MDL2 Assets" FontSize="12"
+                            <Button x:Name="btnRedo" Style="{StaticResource Btn}" FontFamily="Segoe MDL2 Assets" FontSize="12"
                                     Content="&#xE7A6;" Click="Redo_Click" Margin="2,0,0,0" ToolTip="重做 (Ctrl+Y)"
                                     AutomationProperties.AutomationId="btnRedo" />
                             <Button Style="{StaticResource Btn}" FontFamily="Segoe MDL2 Assets" FontSize="12"
                                     Content="&#xE74D;" Click="Clear_Click" Margin="2,0,0,0" ToolTip="清空画布"
                                     AutomationProperties.AutomationId="btnClear" />
 
-                            <Border Width="1" Height="22" Background="#3C4043" Margin="7,0" />
+                            <Border Width="1" Height="22" Background="#3C4043" Margin="6,0" />
 
                             <!-- 屏幕批注 / 截图 / 置顶 / 设置 / 窗口控制 -->
                             <Button Style="{StaticResource Btn}" FontFamily="Segoe MDL2 Assets" FontSize="12"
@@ -161,50 +229,39 @@
                                     Content="&#xE8BB;" Click="Close_Click" Margin="2,0,0,0" ToolTip="退出捷画"
                                     AutomationProperties.AutomationId="btnClose" />
                         </StackPanel>
-                        <StackPanel Orientation="Horizontal">
-                            <TextBlock Text="捷画" FontSize="14" FontWeight="Bold" Foreground="#E8EAED"
+                        <DockPanel LastChildFill="True">
+                            <TextBlock DockPanel.Dock="Left" Text="捷画" FontSize="14" FontWeight="Bold" Foreground="#E8EAED"
                                        VerticalAlignment="Center" Margin="2,0,8,0" />
                             <TextBlock x:Name="StatusText" AutomationProperties.AutomationId="statusText"
                                        Style="{StaticResource Txt}" Foreground="#8AB4F8"
                                        VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
-                        </StackPanel>
+                        </DockPanel>
                     </DockPanel>
 
                     <WrapPanel Margin="10,0,10,6">
-                        <!-- 颜色 -->
-                        <RadioButton x:Name="cBlack" Style="{StaticResource Chip}" Tag="#1A1A1A"
-                                     Click="Color_Click" ToolTip="墨黑">
-                            <Ellipse Width="14" Height="14" Fill="#1A1A1A" Stroke="#5F6368" StrokeThickness="1" />
-                        </RadioButton>
-                        <RadioButton x:Name="cRed" Style="{StaticResource Chip}" Tag="#E5484D"
-                                     Click="Color_Click" ToolTip="朱红">
-                            <Ellipse Width="14" Height="14" Fill="#E5484D" />
-                        </RadioButton>
-                        <RadioButton x:Name="cBlue" Style="{StaticResource Chip}" Tag="#3B82F6"
-                                     Click="Color_Click" ToolTip="蓝">
-                            <Ellipse Width="14" Height="14" Fill="#3B82F6" />
-                        </RadioButton>
-                        <RadioButton x:Name="cGreen" Style="{StaticResource Chip}" Tag="#2E9E5B"
-                                     Click="Color_Click" ToolTip="绿">
-                            <Ellipse Width="14" Height="14" Fill="#2E9E5B" />
-                        </RadioButton>
-                        <RadioButton x:Name="cOrange" Style="{StaticResource Chip}" Tag="#F59E0B"
-                                     Click="Color_Click" ToolTip="橙">
-                            <Ellipse Width="14" Height="14" Fill="#F59E0B" />
-                        </RadioButton>
+                        <!-- 颜色：2×9 色板。前 17 格为预设色（代码按 Palette 生成，插在自定义格之前），末格为自定义取色 -->
+                        <UniformGrid x:Name="PaletteGrid" Rows="2" Columns="9" Margin="0,0,1,0">
+                            <RadioButton x:Name="cCustom" Style="{StaticResource Swatch}" GroupName="color"
+                                         Click="CustomSwatch_Click" ToolTip="自定义颜色…"
+                                         AutomationProperties.AutomationId="swatchCustom">
+                                <Ellipse x:Name="CustomDot" Width="14" Height="14" Fill="Transparent"
+                                         Stroke="{StaticResource Rainbow}" StrokeThickness="1.5" />
+                            </RadioButton>
+                        </UniformGrid>
 
                         <Border Width="1" Height="22" Background="#3C4043" Margin="7,0" />
 
                         <!-- 粗细 -->
-                        <RadioButton x:Name="s1" Style="{StaticResource Chip}" Tag="2"
+                        <!-- 粗细档必须带独立 GroupName：不带时与色板同属一个父容器会被 WPF 当成同一组，互相抢选中态 -->
+                        <RadioButton x:Name="s1" Style="{StaticResource Chip}" Tag="2" GroupName="size"
                                      Click="Size_Click" ToolTip="细">
                             <Ellipse Width="5" Height="5" Fill="#E8EAED" />
                         </RadioButton>
-                        <RadioButton x:Name="s2" Style="{StaticResource Chip}" Tag="4"
+                        <RadioButton x:Name="s2" Style="{StaticResource Chip}" Tag="4" GroupName="size"
                                      Click="Size_Click" ToolTip="中">
                             <Ellipse Width="8" Height="8" Fill="#E8EAED" />
                         </RadioButton>
-                        <RadioButton x:Name="s3" Style="{StaticResource Chip}" Tag="8"
+                        <RadioButton x:Name="s3" Style="{StaticResource Chip}" Tag="8" GroupName="size"
                                      Click="Size_Click" ToolTip="粗">
                             <Ellipse Width="12" Height="12" Fill="#E8EAED" />
                         </RadioButton>
@@ -267,6 +324,9 @@
                        Fill="#261A73E8"
                        HorizontalAlignment="Left" VerticalAlignment="Top"
                        Visibility="Collapsed" IsHitTestVisible="False" />
+            <Path x:Name="ShapePreviewPath" Grid.Row="1"
+                  StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
+                  Visibility="Collapsed" IsHitTestVisible="False" />
         </Grid>
     </Border>
 </Window>

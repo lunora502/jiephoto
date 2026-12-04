@@ -185,22 +185,27 @@ $cx = [int]($inkRect.X + $inkRect.Width / 2)
 $cy = [int]($inkRect.Y + $inkRect.Height / 2)
 Write-Host ("OK 1: canvas ready; ink center=({0},{1})" -f $cx, $cy)
 
-# --- 1b. single-row toolbar: all row-2 controls share one Y band and stay inside the window
+# --- 1b. single-row toolbar: all row-2 controls share one vertical center and stay inside the window.
+#          (Controls keep their natural height, centered in the row the 2-row palette defines, so
+#           compare the palette's midpoint with the other controls' vertical centers.)
 $wr = New-Object S+RECT
 [void][S]::GetWindowRect($h, [ref]$wr)
-$row2 = @("cBlack","s1","mPen","mMarker","mErase","mRect","mClick","mLasso","btnCopy","btnPaste","btnSave")
-$ys = @(); $maxRight = 0
+$swTop = (Invoke-Btn $h "swatch_1A1A1A").Current.BoundingRectangle
+$swBot = (Invoke-Btn $h "swatch_8B5CF6").Current.BoundingRectangle
+$row2 = @("s1","mPen","mMarker","mErase","mRect","mClick","mLasso","btnCopy","btnPaste","btnSave")
+$centers = @([double](($swTop.Top + $swBot.Bottom) / 2))
+$maxRight = [Math]::Max($swTop.Right, $swBot.Right)
 foreach ($id in $row2) {
   $r = (Invoke-Btn $h $id).Current.BoundingRectangle
   if ($r.IsEmpty) { throw "FAIL 1b: $id empty rect" }
-  $ys += [double]$r.Y
+  $centers += [double]($r.Y + $r.Height / 2)
   if ($r.Right -gt $maxRight) { $maxRight = $r.Right }
 }
-$yMin = ($ys | Measure-Object -Minimum).Minimum
-$yMax = ($ys | Measure-Object -Maximum).Maximum
-if (($yMax - $yMin) -gt 6) { throw "FAIL 1b: row-2 controls span $($yMax - $yMin)px vertically (not one row)" }
+$cMin = ($centers | Measure-Object -Minimum).Minimum
+$cMax = ($centers | Measure-Object -Maximum).Maximum
+if (($cMax - $cMin) -gt 6) { throw "FAIL 1b: row-2 controls span $($cMax - $cMin)px vertically (not one row)" }
 if ($maxRight -gt $wr.R + 2) { throw "FAIL 1b: row-2 overflows window (right=$maxRight vs $($wr.R))" }
-Write-Host ("OK 1b: tools fit one row (y-span {0:F1}px, right {1:F0} < {2})" -f ($yMax - $yMin), $maxRight, $wr.R)
+Write-Host ("OK 1b: tools fit one row (center-span {0:F1}px, right {1:F0} < {2})" -f ($cMax - $cMin), $maxRight, $wr.R)
 
 # --- 2. erase + size click keeps erase mode (bugfix regression)
 Select-Chip $h "mErase"

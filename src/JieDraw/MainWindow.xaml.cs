@@ -37,11 +37,31 @@ public partial class MainWindow : Window
     /// <summary>选择工具：None=非选择；Lasso=套索（内建）；Rect=框选（矩形橡皮筋）；Click=点选（Ctrl 加选）。</summary>
     private enum SelTool { None, Lasso, Rect, Click }
     private SelTool _selTool = SelTool.None;
+    private ShapeKind _shapeTool = ShapeKind.None;
 
-    // 框选/点选的鼠标状态
+    // 框选/点选/图形的鼠标状态
     private bool _marqueeActive;   // 框选橡皮筋拖拽中
     private bool _clickTracking;   // 点选按下跟踪中
+    private bool _shapeDrawing;    // 快捷图形拖拽中
     private Point _pressPoint;     // 按下位置（画布 DIP 坐标）
+    private string? _lastSavedFile;
+    private Brush _canvasBgBrush = Brushes.White;
+
+    private static readonly (string Key, string Label)[] CanvasBgModes =
+    {
+        ("white", "纯白"), ("grid", "方格"), ("dot", "点阵"), ("dark", "深色黑板")
+    };
+
+    /// <summary>色板预设色（2 行 × 9 列网格按行填充的前 17 格，末格为自定义颜色）。
+    /// Hex 统一大写，直接与 settings.json 的 PenColor 比对；原有 5 色的值保持不变以兼容旧设置。</summary>
+    private static readonly (string Hex, string Name)[] Palette =
+    {
+        ("#1A1A1A", "墨黑"), ("#6B7280", "深灰"), ("#FFFFFF", "白色"), ("#E5484D", "朱红"),
+        ("#F59E0B", "橙"), ("#EAB308", "黄"), ("#92400E", "棕"), ("#EC4899", "粉"), ("#D946EF", "洋红"),
+        ("#8B5CF6", "紫"), ("#6366F1", "靛蓝"), ("#3B82F6", "蓝"), ("#1E40AF", "深蓝"),
+        ("#38BDF8", "天蓝"), ("#06B6D4", "青"), ("#2E9E5B", "绿"), ("#84CC16", "草绿"),
+    };
+    private readonly List<RadioButton> _colorRadios = new(); // 预设色块 + 自定义格（同组互斥）
 
     // 撤销/重做：统一画布快照栈（同时覆盖笔迹 + 粘贴/截图图片的位置与尺寸）。
     // 两项加固：
@@ -96,12 +116,18 @@ public partial class MainWindow : Window
 
         // 滚轮（光标在画布上）：循环切换粗细档位，免去来回点工具栏
         PreviewMouseWheel += OnPreviewWheel;
+        // 图片文件直接拖放进画布
+        PreviewDragOver += OnPreviewDragOver;
+        PreviewDrop += OnPreviewDrop;
 
         _statusTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
         _statusTimer.Tick += (_, _) => { StatusText.Text = ""; _statusTimer.Stop(); };
 
+        BuildPalette();
+        ApplyCanvasBackground();
         SelectInitialUiState();
         UpdateMaximizeGlyph(); // RestoreWindowBounds 可能已恢复最大化状态
+        UpdateUndoRedoUi();
         btnPin.IsChecked = _settings.Topmost;             // 先置初值（在接线前，避免触发一次 ApplyPin）
         btnPin.Checked += (_, _) => ApplyPin();           // 真实点击 / 空格 / UIA Toggle 都会走 IsChecked 变化
         btnPin.Unchecked += (_, _) => ApplyPin();
@@ -132,6 +158,7 @@ public partial class MainWindow : Window
         _undoStack.Push(before);
         if (_undoStack.Count > MaxUndoDepth) TrimUndo();
         _redoStack.Clear();
+        UpdateUndoRedoUi();
     }
 
     private void CaptureTransformBase()
@@ -167,6 +194,7 @@ public partial class MainWindow : Window
             _burstBase = _lastStable; // 本串突发开始前的画布状态
         _burstTimer.Stop();
         _burstTimer.Start(); // 静默 300ms 后整串提交为一个撤销单元
+        UpdateUndoRedoUi();
     }
 
     private void OnBurstQuiet(object? sender, EventArgs e)
@@ -186,9 +214,31 @@ public partial class MainWindow : Window
 
     private void TrimUndo()
     {
-        var keep = _undoStack.Skip(_undoStack.Count - MaxUndoDepth).ToList();
+        // Stack<T> 按栈顶（最新）→ 栈底（最旧）枚举：保留最新 MaxUndoDepth 条并恢复原序
+        var keep = _undoStack.Take(MaxUndoDepth).Reverse().ToList();
         _undoStack.Clear();
         foreach (var s in keep) _undoStack.Push(s);
+    }
+
+    /// <summary>同步撤销/重做按钮的视觉可用态与步数提示（保持 IsEnabled=true 避免空栈调用抛异常）。</summary>
+    private void UpdateUndoRedoUi()
+    {
+        int undoSteps = _undoStack.Count + (_burstBase is not null ? 1 : 0);
+        int redoSteps = _redoStack.Count;
+        btnUndo.Opacity = undoSteps > 0 ? 1.0 : 0.35;
+        btnRedo.Opacity = redoSteps > 0 ? 1.0 : 0.35;
+        btnUndo.ToolTip = undoSteps > 0 ? $"撤销 (Ctrl+Z) · 可撤 {undoSteps} 步" : "撤销 (Ctrl+Z)";
+        btnRedo.ToolTip = redoSteps > 0 ? $"重做 (Ctrl+Y) · 可重做 {redoSteps} 步" : "重做 (Ctrl+Y)";
+    }
+
+    /// <summary>仅在选择模式下清除选区：在 Ink/Erase 模式下调用 Ink.Select() 会被 WPF 强制切回 Select 模式。</summary>
+    private void ClearSelection()
+    {
+        if (Ink.EditingMode == InkCanvasEditingMode.Select
+            && (Ink.GetSelectedStrokes().Count > 0 || Ink.GetSelectedElements().Count > 0))
+        {
+            Ink.Select(new StrokeCollection(), Array.Empty<UIElement>());
+        }
     }
 
     private void ApplySnapshot(CanvasSnapshot snapshot)
@@ -196,7 +246,7 @@ public partial class MainWindow : Window
         _restoring = true;
         try
         {
-            Ink.Select(new StrokeCollection(), Array.Empty<UIElement>());
+            ClearSelection();
             var restored = snapshot.Strokes.Clone();       // 深拷贝笔迹，防止后续移动修改栈内副本
             restored.StrokesChanged += OnStrokesChanged;   // 换了集合实例，事件需重挂
             Ink.Strokes = restored;
@@ -225,20 +275,22 @@ public partial class MainWindow : Window
 
     private void DoUndo()
     {
-        if (_undoStack.Count == 0) { AppLog.Log("undo: empty stack"); return; }
+        if (_undoStack.Count == 0) { AppLog.Log("undo: empty stack"); UpdateUndoRedoUi(); return; }
         _redoStack.Push(CaptureSnapshot());
         var snap = _undoStack.Pop();
         AppLog.Log($"undo: apply {snap.Strokes.Count} strokes, {snap.Images.Count} images");
         ApplySnapshot(snap);
+        UpdateUndoRedoUi();
     }
 
     private void DoRedo()
     {
-        if (_redoStack.Count == 0) { AppLog.Log("redo: empty stack"); return; }
+        if (_redoStack.Count == 0) { AppLog.Log("redo: empty stack"); UpdateUndoRedoUi(); return; }
         _undoStack.Push(CaptureSnapshot());
         var snap = _redoStack.Pop();
         AppLog.Log($"redo: apply {snap.Strokes.Count} strokes, {snap.Images.Count} images");
         ApplySnapshot(snap);
+        UpdateUndoRedoUi();
     }
 
     private void Undo_Click(object sender, RoutedEventArgs e) => Undo();
@@ -520,11 +572,7 @@ public partial class MainWindow : Window
 
     private void SelectInitialUiState()
     {
-        foreach (var rb in new[] { cBlack, cRed, cBlue, cGreen, cOrange })
-            rb.IsChecked = (string)rb.Tag! == _settings.PenColor;
-        if (cBlack.IsChecked != true && cRed.IsChecked != true && cBlue.IsChecked != true
-            && cGreen.IsChecked != true && cOrange.IsChecked != true)
-            cBlack.IsChecked = true;
+        SyncColorRadios();
 
         SyncSizeRadios();
 
@@ -532,15 +580,133 @@ public partial class MainWindow : Window
         Ink.EditingMode = InkCanvasEditingMode.Ink;
     }
 
-    // ---------- 工具栏事件 ----------
+    // ---------- 颜色：色板 + 自定义取色 ----------
 
-    private void Color_Click(object sender, RoutedEventArgs e)
+    /// <summary>按 Palette 生成色块并插到自定义格之前（自定义格在 XAML 里，须保持为末格）。</summary>
+    private void BuildPalette()
     {
-        _settings.PenColor = (string)((FrameworkElement)sender).Tag!;
+        var darkEdge = new SolidColorBrush(Color.FromRgb(0x5F, 0x63, 0x68));
+        darkEdge.Freeze();
+        for (int i = 0; i < Palette.Length; i++)
+        {
+            var (hex, name) = Palette[i];
+            var color = (Color)ColorConverter.ConvertFromString(hex);
+            var fill = new SolidColorBrush(color);
+            fill.Freeze();
+            var dot = new System.Windows.Shapes.Ellipse { Width = 14, Height = 14, Fill = fill };
+            // 近黑色在深色工具栏上看不见，补一圈细描边
+            if ((0.299 * color.R + 0.587 * color.G + 0.114 * color.B) / 255 < 0.08)
+                dot.Stroke = darkEdge;
+            var rb = new RadioButton
+            {
+                Style = (Style)FindResource("Swatch"),
+                GroupName = "color", // 与粗细档（GroupName=size）分开：同父容器下无 GroupName 的 RadioButton 会被当成一组互斥
+                Tag = hex,
+                ToolTip = name,
+                Content = dot
+            };
+            System.Windows.Automation.AutomationProperties.SetAutomationId(rb, "swatch_" + hex.Substring(1));
+            rb.Click += Color_Click;
+            PaletteGrid.Children.Insert(i, rb);
+        }
+        _colorRadios.AddRange(PaletteGrid.Children.OfType<RadioButton>());
+    }
+
+    /// <summary>按当前画笔色同步色板选中态；无预设匹配时（手改设置等来源的任意颜色）归入自定义格。</summary>
+    private void SyncColorRadios()
+    {
+        if (Palette.All(p => p.Hex != _settings.PenColor))
+            _settings.CustomColor = _settings.PenColor;
+        UpdateCustomSwatch();
+
+        foreach (var rb in _colorRadios)
+            rb.IsChecked = (string)rb.Tag! == _settings.PenColor;
+    }
+
+    /// <summary>自定义格外观：彩虹描边常驻作标识，内部填充当前自定义色（尚未取色时透明）。</summary>
+    private void UpdateCustomSwatch()
+    {
+        var custom = TryParseColor(_settings.CustomColor);
+        cCustom.Tag = custom is null ? "" : _settings.CustomColor;
+        CustomDot.Fill = custom is null ? Brushes.Transparent : new SolidColorBrush(custom.Value);
+        cCustom.ToolTip = custom is null
+            ? "自定义颜色…（任意取色）"
+            : $"自定义色 {cCustom.Tag}（点击选用；已选中时再点可更换）";
+    }
+
+    private static Color? TryParseColor(string? s)
+    {
+        try { return (Color)ColorConverter.ConvertFromString(s ?? ""); }
+        catch { return null; }
+    }
+
+    private static System.Drawing.Color ToDrawingColor(Color c) =>
+        System.Drawing.Color.FromArgb(c.R, c.G, c.B);
+
+    private void Color_Click(object sender, RoutedEventArgs e) =>
+        SetPenColor((string)((FrameworkElement)sender).Tag!);
+
+    /// <summary>设置画笔色：回绘制模式 + 应用 + 持久化（色板与自定义色共用）。</summary>
+    private void SetPenColor(string hex)
+    {
+        _settings.PenColor = hex;
         EnsureInkMode();
         ApplyDrawingAttributes();
         SettingsStore.Save(_settings);
     }
+
+    /// <summary>自定义色格。点击时 RadioButton 已被置为选中，须按"点击前的画笔色"判断走向：
+    /// 自定义色尚未设置或已生效 → 打开取色对话框更换；否则直接选用已有的自定义色。</summary>
+    private void CustomSwatch_Click(object sender, RoutedEventArgs e)
+    {
+        bool customActive = !string.IsNullOrEmpty(_settings.CustomColor) && _settings.PenColor == _settings.CustomColor;
+        if (!customActive && !string.IsNullOrEmpty(_settings.CustomColor))
+        {
+            SetPenColor(_settings.CustomColor);
+            return;
+        }
+
+        if (PickCustomColor() is { } hex)
+        {
+            _settings.CustomColor = hex;
+            SetPenColor(hex);
+        }
+        SyncColorRadios(); // 取消时把点击造成的选中态还原回当前画笔色
+    }
+
+    /// <summary>系统取色对话框（WinForms ColorDialog）。以画板为 owner，保证弹在置顶画板之上；取消返回 null。</summary>
+    private string? PickCustomColor()
+    {
+        using var dlg = new System.Windows.Forms.ColorDialog
+        {
+            AllowFullOpen = true,
+            AnyColor = true,
+            SolidColorOnly = true,
+            FullOpen = true,
+            Color = ToDrawingColor(TryParseColor(_settings.CustomColor)
+                    ?? (Color)ColorConverter.ConvertFromString(_settings.PenColor))
+        };
+        var syncCtx = SynchronizationContext.Current; // WinForms 模态循环可能替换同步上下文，用完还原
+        try
+        {
+            if (dlg.ShowDialog(new Win32Window(_hwnd)) != System.Windows.Forms.DialogResult.OK)
+                return null;
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(syncCtx);
+        }
+        var c = dlg.Color;
+        return $"#{c.R:X2}{c.G:X2}{c.B:X2}";
+    }
+
+    /// <summary>用 HWND 包装 IWin32Window，给 WinForms 对话框当 owner。</summary>
+    private sealed class Win32Window(IntPtr handle) : System.Windows.Forms.IWin32Window
+    {
+        public IntPtr Handle { get; } = handle;
+    }
+
+    // ---------- 工具栏事件 ----------
 
     private void Size_Click(object sender, RoutedEventArgs e)
     {
@@ -563,7 +729,7 @@ public partial class MainWindow : Window
         ApplyMode((string)((FrameworkElement)sender).Tag!);
     }
 
-    /// <summary>切换到指定模式并同步芯片选中态（工具栏点击与 Ctrl+1-6 快捷键共用）。</summary>
+    /// <summary>切换到指定模式并同步芯片选中态（工具栏点击与 Ctrl+1..0 快捷键共用）。</summary>
     private void ApplyMode(string tag)
     {
         EndMarquee();
@@ -571,26 +737,59 @@ public partial class MainWindow : Window
         {
             case "erase":
                 _selTool = SelTool.None;
+                _shapeTool = ShapeKind.None;
+                Ink.Cursor = null;
                 Ink.EditingMode = InkCanvasEditingMode.EraseByPoint;
                 mErase.IsChecked = true;
                 break;
             case "rect":
                 _selTool = SelTool.Rect;
+                _shapeTool = ShapeKind.None;
+                Ink.Cursor = null;
                 Ink.EditingMode = InkCanvasEditingMode.Select; // 选中集仍在：可拖动/调柄
                 mRect.IsChecked = true;
                 break;
             case "click":
                 _selTool = SelTool.Click;
+                _shapeTool = ShapeKind.None;
+                Ink.Cursor = null;
                 Ink.EditingMode = InkCanvasEditingMode.Select;
                 mClick.IsChecked = true;
                 break;
             case "lasso":
                 _selTool = SelTool.Lasso;
+                _shapeTool = ShapeKind.None;
+                Ink.Cursor = null;
                 Ink.EditingMode = InkCanvasEditingMode.Select; // 内建套索圈选
                 mLasso.IsChecked = true;
                 break;
+            case "shape_line":
+            case "shape_arrow":
+            case "shape_rect":
+            case "shape_ellipse":
+                _selTool = SelTool.None;
+                _shapeTool = tag switch
+                {
+                    "shape_line" => ShapeKind.Line,
+                    "shape_arrow" => ShapeKind.Arrow,
+                    "shape_rect" => ShapeKind.Rect,
+                    _ => ShapeKind.Ellipse
+                };
+                ClearSelection();
+                Ink.EditingMode = InkCanvasEditingMode.None;
+                Ink.Cursor = Cursors.Cross;
+                (tag switch
+                {
+                    "shape_line" => mShapeLine,
+                    "shape_arrow" => mShapeArrow,
+                    "shape_rect" => mShapeRect,
+                    _ => mShapeEllipse
+                }).IsChecked = true;
+                break;
             default:
                 _selTool = SelTool.None;
+                _shapeTool = ShapeKind.None;
+                Ink.Cursor = null;
                 _mode = tag == "marker" ? DrawMode.Marker : DrawMode.Pen;
                 Ink.EditingMode = InkCanvasEditingMode.Ink;
                 (_mode == DrawMode.Marker ? mMarker : mPen).IsChecked = true;
@@ -599,10 +798,21 @@ public partial class MainWindow : Window
         }
     }
 
-    // ---------- 框选 / 点选 ----------
+    // ---------- 框选 / 点选 / 快捷几何图形 ----------
 
     private void Ink_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
+        if (_shapeTool != ShapeKind.None)
+        {
+            e.Handled = true;
+            _pressPoint = e.GetPosition(Ink);
+            _shapeDrawing = true;
+            Ink.CaptureMouse();
+            UpdateShapePreview(_pressPoint, _pressPoint);
+            ShapePreviewPath.Visibility = Visibility.Visible;
+            return;
+        }
+
         if (_selTool != SelTool.Rect && _selTool != SelTool.Click) return;
         var p = e.GetPosition(Ink);
 
@@ -627,12 +837,42 @@ public partial class MainWindow : Window
 
     private void Ink_PreviewMouseMove(object sender, MouseEventArgs e)
     {
+        if (_shapeDrawing)
+        {
+            UpdateShapePreview(_pressPoint, e.GetPosition(Ink));
+            return;
+        }
         if (!_marqueeActive) return;
         UpdateMarquee(_pressPoint, e.GetPosition(Ink));
     }
 
     private void Ink_PreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
     {
+        if (_shapeDrawing)
+        {
+            _shapeDrawing = false;
+            Ink.ReleaseMouseCapture();
+            ShapePreviewPath.Visibility = Visibility.Collapsed;
+            ShapePreviewPath.Data = null;
+
+            var p = e.GetPosition(Ink);
+            var shift = Keyboard.Modifiers.HasFlag(ModifierKeys.Shift);
+            var color = TryParseColor(_settings.PenColor) ?? Color.FromRgb(0x1A, 0x1A, 0x1A);
+            var stroke = ShapeStrokeBuilder.BuildStroke(_shapeTool, _pressPoint, p, color, _settings.PenSize, shift);
+            if (stroke is not null)
+            {
+                CommitBurst();
+                var before = CaptureSnapshot();
+                _restoring = true;
+                try { Ink.Strokes.Add(stroke); }
+                finally { _restoring = false; }
+                PushUndoSnapshot(before, "shape-" + _shapeTool.ToString().ToLowerInvariant());
+                _lastStable = CaptureSnapshot();
+                ScheduleDraftSave();
+            }
+            return;
+        }
+
         if (_marqueeActive)
         {
             _marqueeActive = false;
@@ -742,16 +982,33 @@ public partial class MainWindow : Window
             rb.IsChecked = (string)rb.Tag! == _settings.PenSize.ToString();
     }
 
-    /// <summary>点选命中判定：点到笔迹任一采样点距离 ≤6 DIP 即命中。
+    /// <summary>点选命中判定：点到笔迹任一线段的最短距离 ≤6 DIP 即命中（兼顾直线/矩形边与快速手绘）。
     /// 内建 HitTest(Point) 容差是亚像素级，鼠标点细线几乎必 miss，不可用。</summary>
     private static bool IsPointNearStroke(Point p, System.Windows.Ink.Stroke s)
     {
-        foreach (var sp in s.StylusPoints)
+        var pts = s.StylusPoints;
+        if (pts.Count == 0) return false;
+        if (pts.Count == 1)
         {
-            var dx = sp.X - p.X; var dy = sp.Y - p.Y;
-            if (dx * dx + dy * dy <= 36) return true; // 6^2
+            var dx = pts[0].X - p.X; var dy = pts[0].Y - p.Y;
+            return dx * dx + dy * dy <= 36;
+        }
+        for (int i = 0; i < pts.Count - 1; i++)
+        {
+            var a = new Point(pts[i].X, pts[i].Y);
+            var b = new Point(pts[i + 1].X, pts[i + 1].Y);
+            if (ShapeStrokeBuilder.DistanceToSegmentSquared(p, a, b) <= 36) return true; // 6^2
         }
         return false;
+    }
+
+    private void UpdateShapePreview(Point start, Point current)
+    {
+        var shift = Keyboard.Modifiers.HasFlag(ModifierKeys.Shift);
+        var color = TryParseColor(_settings.PenColor) ?? Color.FromRgb(0x1A, 0x1A, 0x1A);
+        ShapePreviewPath.Stroke = new SolidColorBrush(color);
+        ShapePreviewPath.StrokeThickness = _settings.PenSize;
+        ShapePreviewPath.Data = ShapeStrokeBuilder.BuildPreviewGeometry(_shapeTool, start, current, _settings.PenSize, shift);
     }
 
     private void UpdateMarquee(Point a, Point b)
@@ -766,19 +1023,146 @@ public partial class MainWindow : Window
     {
         _marqueeActive = false;
         _clickTracking = false;
+        _shapeDrawing = false;
         MarqueeRect.Visibility = Visibility.Collapsed;
+        ShapePreviewPath.Visibility = Visibility.Collapsed;
+        ShapePreviewPath.Data = null;
         if (Ink.IsMouseCaptured) Ink.ReleaseMouseCapture();
     }
 
-    /// <summary>回到对应的绘制模式（保持当前笔种，同时退出选择模式避免拦截画笔输入）。</summary>
+    /// <summary>回到对应的绘制模式（保持当前笔种或图形模式，退出选择/橡皮避免拦截画笔输入）。</summary>
     private void EnsureInkMode()
     {
         EndMarquee();
         _selTool = SelTool.None;
+        if (_shapeTool != ShapeKind.None) return; // 图形模式下改色只更新线条色，不跳回手绘笔
+        Ink.Cursor = null;
         if (Ink.EditingMode == InkCanvasEditingMode.Ink) return;
         (_mode == DrawMode.Marker ? mMarker : mPen).IsChecked = true;
         Ink.EditingMode = InkCanvasEditingMode.Ink;
         ApplyDrawingAttributes();
+    }
+
+    // ---------- 画布底纹（纯白 / 方格 / 点阵 / 深色黑板） ----------
+
+    private void CycleBg_Click(object sender, RoutedEventArgs e)
+    {
+        int idx = Array.FindIndex(CanvasBgModes, m => string.Equals(m.Key, _settings.CanvasBackground, StringComparison.OrdinalIgnoreCase));
+        idx = (idx + 1) % CanvasBgModes.Length;
+        var next = CanvasBgModes[idx];
+        _settings.CanvasBackground = next.Key;
+        ApplyCanvasBackground();
+        SettingsStore.Save(_settings);
+
+        if (next.Key == "dark" && string.Equals(_settings.PenColor, "#1A1A1A", StringComparison.OrdinalIgnoreCase))
+            Flash($"画布底纹：{next.Label}（提示：可切换浅色画笔更清晰）");
+        else
+            Flash($"画布底纹：{next.Label}");
+    }
+
+    private void ApplyCanvasBackground()
+    {
+        var key = (_settings.CanvasBackground ?? "white").ToLowerInvariant();
+        var mode = CanvasBgModes.FirstOrDefault(m => m.Key == key);
+        if (string.IsNullOrEmpty(mode.Key))
+        {
+            key = "white";
+            mode = CanvasBgModes[0];
+        }
+        _canvasBgBrush = BuildCanvasBackgroundBrush(key);
+        Ink.Background = _canvasBgBrush;
+        btnBg.ToolTip = $"画布底纹：{mode.Label}（点击循环切换：白底 / 方格 / 点阵 / 深色黑板）";
+    }
+
+    private static Brush BuildCanvasBackgroundBrush(string key)
+    {
+        switch (key)
+        {
+            case "grid":
+            {
+                const double step = 24;
+                var group = new DrawingGroup();
+                group.Children.Add(new GeometryDrawing(Brushes.White, null, new RectangleGeometry(new Rect(0, 0, step, step))));
+                var pen = new Pen(new SolidColorBrush(Color.FromRgb(0xD4, 0xD9, 0xE0)), 1);
+                pen.Freeze();
+                var lines = new GeometryGroup();
+                lines.Children.Add(new LineGeometry(new Point(0, step - 0.5), new Point(step, step - 0.5)));
+                lines.Children.Add(new LineGeometry(new Point(step - 0.5, 0), new Point(step - 0.5, step)));
+                group.Children.Add(new GeometryDrawing(null, pen, lines));
+                var db = new DrawingBrush(group)
+                {
+                    TileMode = TileMode.Tile,
+                    Viewbox = new Rect(0, 0, step, step),
+                    ViewboxUnits = BrushMappingMode.Absolute,
+                    Viewport = new Rect(0, 0, step, step),
+                    ViewportUnits = BrushMappingMode.Absolute
+                };
+                db.Freeze();
+                return db;
+            }
+            case "dot":
+            {
+                const double step = 20;
+                var group = new DrawingGroup();
+                group.Children.Add(new GeometryDrawing(Brushes.White, null, new RectangleGeometry(new Rect(0, 0, step, step))));
+                var dotBrush = new SolidColorBrush(Color.FromRgb(0xB4, 0xBC, 0xC8));
+                dotBrush.Freeze();
+                group.Children.Add(new GeometryDrawing(dotBrush, null, new EllipseGeometry(new Point(step / 2, step / 2), 1.3, 1.3)));
+                var db = new DrawingBrush(group)
+                {
+                    TileMode = TileMode.Tile,
+                    Viewbox = new Rect(0, 0, step, step),
+                    ViewboxUnits = BrushMappingMode.Absolute,
+                    Viewport = new Rect(0, 0, step, step),
+                    ViewportUnits = BrushMappingMode.Absolute
+                };
+                db.Freeze();
+                return db;
+            }
+            case "dark":
+            {
+                var b = new SolidColorBrush(Color.FromRgb(0x1E, 0x1F, 0x22));
+                b.Freeze();
+                return b;
+            }
+            default:
+                return Brushes.White;
+        }
+    }
+
+    // ---------- 文件拖放进画布 ----------
+
+    private void OnPreviewDragOver(object sender, DragEventArgs e)
+    {
+        if (e.Data.GetDataPresent(DataFormats.FileDrop)
+            && e.Data.GetData(DataFormats.FileDrop) is string[] files
+            && files.Any(ClipboardImageHelper.IsSupportedImageFile))
+        {
+            e.Effects = DragDropEffects.Copy;
+            e.Handled = true;
+        }
+    }
+
+    private void OnPreviewDrop(object sender, DragEventArgs e)
+    {
+        if (!e.Data.GetDataPresent(DataFormats.FileDrop)
+            || e.Data.GetData(DataFormats.FileDrop) is not string[] files)
+            return;
+
+        var loaded = new List<BitmapSource>();
+        foreach (var path in files)
+        {
+            if (!ClipboardImageHelper.IsSupportedImageFile(path)) continue;
+            var bs = ClipboardImageHelper.TryLoadFromFile(path);
+            if (bs is not null) loaded.Add(bs);
+        }
+
+        if (loaded.Count == 0) return;
+        e.Handled = true;
+        var msg = loaded.Count == 1
+            ? "已拖入图片，可直接手绘；选择工具可拖动/缩放"
+            : $"已拖入 {loaded.Count} 张图片，可直接手绘；选择工具可拖动/缩放";
+        AddImagesToCanvas(loaded, "drop", msg);
     }
 
     /// <summary>分级清空：有笔迹时先清笔迹留底图，再点一次清图片（两步均可 Ctrl+Z 撤销）。</summary>
@@ -793,7 +1177,7 @@ public partial class MainWindow : Window
         _restoring = true;
         try
         {
-            Ink.Select(new StrokeCollection(), Array.Empty<UIElement>());
+            ClearSelection();
             if (hasStrokes)
                 Ink.Strokes.Clear();
             else
@@ -838,7 +1222,7 @@ public partial class MainWindow : Window
     private void Annotate_Click(object sender, RoutedEventArgs e)
     {
         HideCanvas(); // 画板先收起，避免与覆盖层抢焦点
-        new AnnotateWindow().Show();
+        AnnotateWindow.ShowOrActivate();
     }
 
     // ---------- 置顶开关 ----------
@@ -965,7 +1349,7 @@ public partial class MainWindow : Window
         PushUndoSnapshot(before, logTag);
         _lastStable = CaptureSnapshot();
         ScheduleDraftSave();
-        Ink.Select(new StrokeCollection(), Array.Empty<UIElement>());
+        ClearSelection();
         EnsureInkMode();
         Flash(flashMsg);
     }
@@ -1163,12 +1547,20 @@ public partial class MainWindow : Window
         base.OnPreviewKeyDown(e);
         if (e.Key == Key.Escape)
         {
-            HideCanvas();
+            if (_shapeDrawing || _marqueeActive)
+                EndMarquee(); // 拖拽中按 Esc 只取消本次框选/图形，不收起画板
+            else
+                HideCanvas();
             e.Handled = true;
         }
         else if (e.Key == Key.S && Keyboard.Modifiers == ModifierKeys.Control)
         {
             SavePng();
+            e.Handled = true;
+        }
+        else if (e.Key == Key.O && Keyboard.Modifiers == (ModifierKeys.Control | ModifierKeys.Shift))
+        {
+            OpenSaveFolder();
             e.Handled = true;
         }
         else if (e.Key == Key.F11)
@@ -1210,7 +1602,7 @@ public partial class MainWindow : Window
             _restoring = true;
             try
             {
-                Ink.Select(new StrokeCollection(), Array.Empty<UIElement>());
+                ClearSelection();
                 foreach (var s in selStrokes) Ink.Strokes.Remove(s);
                 foreach (var el in selElements) Ink.Children.Remove(el);
             }
@@ -1237,7 +1629,7 @@ public partial class MainWindow : Window
         }
         else if (Keyboard.Modifiers == ModifierKeys.Control)
         {
-            // Ctrl+1..6：笔/荧光笔/橡皮/框选/点选/套索（工具栏芯片同一逻辑）
+            // Ctrl+1..6：笔/荧光笔/橡皮/框选/点选/套索；Ctrl+7/8/9/0：直线/箭头/矩形/椭圆
             switch (e.Key)
             {
                 case Key.D1 or Key.NumPad1: ApplyMode("ink"); e.Handled = true; break;
@@ -1246,6 +1638,10 @@ public partial class MainWindow : Window
                 case Key.D4 or Key.NumPad4: ApplyMode("rect"); e.Handled = true; break;
                 case Key.D5 or Key.NumPad5: ApplyMode("click"); e.Handled = true; break;
                 case Key.D6 or Key.NumPad6: ApplyMode("lasso"); e.Handled = true; break;
+                case Key.D7 or Key.NumPad7: ApplyMode("shape_line"); e.Handled = true; break;
+                case Key.D8 or Key.NumPad8: ApplyMode("shape_arrow"); e.Handled = true; break;
+                case Key.D9 or Key.NumPad9: ApplyMode("shape_rect"); e.Handled = true; break;
+                case Key.D0 or Key.NumPad0: ApplyMode("shape_ellipse"); e.Handled = true; break;
             }
         }
     }
@@ -1267,7 +1663,7 @@ public partial class MainWindow : Window
         using (var dc = dv.RenderOpen())
         {
             if (!_settings.TransparentExport)
-                dc.DrawRectangle(Brushes.White, null,
+                dc.DrawRectangle(_canvasBgBrush, null,
                     new Rect(0, 0, Ink.ActualWidth, Ink.ActualHeight));
             foreach (var child in Ink.Children.OfType<System.Windows.Controls.Image>())
             {
@@ -1295,6 +1691,7 @@ public partial class MainWindow : Window
             var enc = new PngBitmapEncoder();
             enc.Frames.Add(BitmapFrame.Create(rtb));
             var file = PngExport.Save(_settings.SaveDir, "JieDraw", enc.Save);
+            _lastSavedFile = file;
 
             Flash("已保存 " + file);
             AppLog.Log("saved " + file);
@@ -1303,6 +1700,32 @@ public partial class MainWindow : Window
         {
             AppLog.Log("save failed: " + ex);
             Flash("保存失败");
+        }
+    }
+
+    /// <summary>打开当前保存目录（若刚保存过图片，直接在资源管理器中选中该文件）。</summary>
+    public void OpenSaveFolder()
+    {
+        try
+        {
+            var dir = string.IsNullOrWhiteSpace(_settings.SaveDir)
+                ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "JieDraw")
+                : _settings.SaveDir;
+            Directory.CreateDirectory(dir);
+            if (!string.IsNullOrEmpty(_lastSavedFile) && File.Exists(_lastSavedFile))
+            {
+                Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{_lastSavedFile}\"") { UseShellExecute = true });
+            }
+            else
+            {
+                Process.Start(new ProcessStartInfo("explorer.exe", $"\"{dir}\"") { UseShellExecute = true });
+            }
+            AppLog.Log("open save folder: " + dir);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Log("open save folder failed: " + ex.Message);
+            Flash("无法打开保存目录");
         }
     }
 
@@ -1316,17 +1739,30 @@ public partial class MainWindow : Window
         CopyBitmapToClipboard(rtb, "已复制到剪贴板");
     }
 
+    /// <summary>同时写入标准位图与原生 PNG 流，既兼容传统应用，也保留透明导出时的完整 Alpha 通道。</summary>
     private async void CopyBitmapToClipboard(BitmapSource bitmap, string successMsg)
     {
         if (_clipboardBusy) return;
         _clipboardBusy = true;
         try
         {
+            byte[] pngBytes;
+            using (var ms = new MemoryStream())
+            {
+                var enc = new PngBitmapEncoder();
+                enc.Frames.Add(BitmapFrame.Create(bitmap));
+                enc.Save(ms);
+                pngBytes = ms.ToArray();
+            }
+
             for (int attempt = 1; attempt <= 4; attempt++)
             {
                 try
                 {
-                    Clipboard.SetImage(bitmap);
+                    var data = new DataObject();
+                    data.SetImage(bitmap);
+                    data.SetData("PNG", new MemoryStream(pngBytes), autoConvert: false);
+                    Clipboard.SetDataObject(data, copy: true);
                     Flash(successMsg);
                     return;
                 }

@@ -28,10 +28,19 @@ public static class T4 {
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder sb, int max);
   [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
-  [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint dx, uint dy, uint data, UIntPtr extra);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint dx, uint dy, int data, UIntPtr extra);
   [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int hh, uint flags);
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll", SetLastError=true)] public static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
+  [DllImport("user32.dll")] public static extern bool CloseDesktop(IntPtr hDesktop);
   public struct RECT { public int L; public int T; public int R; public int B; }
+  public static bool IsDesktopLocked() {
+    IntPtr h = OpenInputDesktop(0, false, 0x0001);
+    if (h == IntPtr.Zero) return true;
+    CloseDesktop(h);
+    return false;
+  }
 }
 "@
 [void][T4]::SetProcessDPIAware()
@@ -94,11 +103,12 @@ function Draw-Line([int]$x0, [int]$y, [int]$len) {
 $draftPath = Join-Path $env:APPDATA "JieDraw\draft.isf"
 $runPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
 
-# lock detection: lock screen window sits above everything; its title contains 锁屏
-function Test-Locked([IntPtr]$hwnd, [string]$inkCenterTitle) {
-  if ((Get-Process LockApp -ErrorAction SilentlyContinue) -ne $null) { return $true }
-  if ($inkCenterTitle -match [char]0x9501) { return $true }  # 锁
-  return $false
+# lock detection: OpenInputDesktop fails OR foreground window is LockApp
+function Test-Locked {
+  if ([T4]::IsDesktopLocked()) { return $true }
+  $w = 0
+  [void][T4]::GetWindowThreadProcessId([T4]::GetForegroundWindow(), [ref]$w)
+  return ($w -ne 0 -and (Get-Process -Id $w -ErrorAction SilentlyContinue).ProcessName -eq "LockApp")
 }
 
 # --- 1. draft debounce autosave (crash protection: kill WITHOUT hide)
@@ -117,7 +127,7 @@ $cx = [int]($ink.X + $ink.Width / 2); $cy = [int]($ink.Y + $ink.Height / 2)
 Press $h "btnClear"; Start-Sleep -Milliseconds 500
 
 # lock check: under lock screen all synthetic clicks land on the lock window
-$locked = (Get-Process LockApp -ErrorAction SilentlyContinue) -ne $null
+$locked = Test-Locked
 if ($locked) {
   Write-Host "SKIP 1/3: desktop locked (LockApp present) - synthetic mouse cannot reach apps; rerun when unlocked"
 } else {

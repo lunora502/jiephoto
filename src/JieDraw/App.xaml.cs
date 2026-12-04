@@ -143,6 +143,7 @@ public partial class App : System.Windows.Application
         var menu = new ContextMenuStrip();
         menu.Items.Add("打开画板（" + hotkey + "）", null, (_, _) => Toggle());
         menu.Items.Add("屏幕批注", null, (_, _) => OpenAnnotate());
+        menu.Items.Add("打开保存目录", null, (_, _) => Dispatcher.BeginInvoke(() => _main.OpenSaveFolder()));
         menu.Items.Add("设置…", null, (_, _) => OpenSettings());
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("退出", null, (_, _) => Shutdown());
@@ -162,7 +163,7 @@ public partial class App : System.Windows.Application
         try
         {
             if (_main.IsVisible) _main.Hide();
-            new AnnotateWindow().Show();
+            AnnotateWindow.ShowOrActivate();
         }
         catch (Exception ex) { AppLog.Log("annotate open failed: " + ex); }
     });

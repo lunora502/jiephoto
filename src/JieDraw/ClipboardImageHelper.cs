@@ -24,6 +24,13 @@ internal static class ClipboardImageHelper
         ".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff", ".webp"
     };
 
+    public static bool IsSupportedImageFile(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return false;
+        var ext = Path.GetExtension(path);
+        return ImageExtensions.Contains(ext) && File.Exists(path);
+    }
+
     public sealed record ReadResult(List<BitmapSource> Images, bool ClipboardBusy);
 
     /// <summary>精确检测剪贴板是否包含本应用复制的 ISF 矢量笔迹（避免 InkCanvas.CanPaste 被文本/XAML 误触发）。</summary>

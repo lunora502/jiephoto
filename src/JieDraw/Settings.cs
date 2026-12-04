@@ -10,6 +10,8 @@ public sealed class AppSettings
 {
     public string Hotkey { get; set; } = "Alt+Q";
     public string PenColor { get; set; } = "#1A1A1A";
+    /// <summary>色板末格的自定义颜色；空 = 尚未取色。</summary>
+    public string CustomColor { get; set; } = "";
     public int PenSize { get; set; } = 4;
     public bool Topmost { get; set; } = true;
     /// <summary>导出目录；空 = 默认 图片\JieDraw\。</summary>
@@ -17,6 +19,9 @@ public sealed class AppSettings
 
     /// <summary>导出 PNG 是否透明背景（无选中复制/保存时生效）。</summary>
     public bool TransparentExport { get; set; } = false;
+
+    /// <summary>画布底纹：white（纯白）/ grid（方格）/ dot（点阵）/ dark（深色黑板）。</summary>
+    public string CanvasBackground { get; set; } = "white";
 
     /// <summary>更新检查地址；空 = 不检查。支持 http(s):// 与 file://。</summary>
     public string UpdateUrl { get; set; } = "";

@@ -49,7 +49,7 @@
                  HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
                  PreviewKeyDown="HotkeyBox_PreviewKeyDown" />
 
-        <TextBlock Text="可选：点击输入框后按下组合键即可更改；清空并保存 = 停用全局热键（仅托盘唤起）"
+        <TextBlock Text="可选：点击输入框后按下组合键即可更改；按 Backspace/Delete 清空并保存 = 停用全局热键"
                    Foreground="#9AA0A6" FontSize="11" Margin="2,6,0,0" TextWrapping="Wrap" />
 
         <CheckBox x:Name="ChkAutoStart"

@@ -33,6 +33,7 @@ public static class T6 {
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
   [DllImport("user32.dll", SetLastError=true)] public static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
   [DllImport("user32.dll")] public static extern bool CloseDesktop(IntPtr hDesktop);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   public static bool IsDesktopLocked() {
     IntPtr h = OpenInputDesktop(0, false, 0x0001);
     if (h == IntPtr.Zero) return true;
@@ -168,7 +169,12 @@ if (-not [T6]::IsWindowVisible($h)) { Toggle $h; Start-Sleep -Milliseconds 800 }
 Start-Sleep -Milliseconds 400
 Clear-All $h
 
-$locked = [T6]::IsDesktopLocked()
+# Locked = input desktop is not ours, OR the Win11 lock screen (LockApp) is the foreground window:
+# in the latter state OpenInputDesktop still succeeds but injected clicks land on the lock screen
+$w = 0
+[void][T6]::GetWindowThreadProcessId([T6]::GetForegroundWindow(), [ref]$w)
+$fgProc = if ($w -ne 0) { (Get-Process -Id $w -ErrorAction SilentlyContinue).ProcessName } else { "" }
+$locked = [T6]::IsDesktopLocked() -or $fgProc -eq "LockApp"
 
 # --- 1. Bitmap paste + centered alignment check
 $bmp1 = Make-SolidBitmap 360 260 ([System.Drawing.Color]::FromArgb(255, 40, 90, 220)) ([System.Drawing.Color]::FromArgb(255, 220, 40, 40))

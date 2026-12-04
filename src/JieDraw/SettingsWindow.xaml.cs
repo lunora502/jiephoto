@@ -57,6 +57,14 @@ public partial class SettingsWindow : Window
 
         if (key == Key.Escape) { Close(); return; }   // Esc = 取消设置
         if (key == Key.Enter) { Ok_Click(sender, e); return; }
+        if (Keyboard.Modifiers == ModifierKeys.None && key is Key.Back or Key.Delete)
+        {
+            // Backspace / Delete 直接清空热键（保存即停用全局热键）
+            _captured = "";
+            HotkeyBox.Text = "";
+            ErrorText.Text = "";
+            return;
+        }
 
         // 组合：Keyboard.Modifiers 反映当前按住的修饰键
         var spec = ModifierSpec(Keyboard.Modifiers) + key.ToString();
