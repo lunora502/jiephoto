@@ -1,43 +1,37 @@
 using System;
 using System.IO;
 using System.Linq;
-using System.Threading.Tasks;
+using System.Runtime.CompilerServices;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
-using System.Windows.Forms;
+using System.Windows.Threading;
 
 namespace JieDraw;
 
 /// <summary>
-/// 应用生命周期：单实例 → 预创建主窗口（注册热键）→ 托盘常驻。
-/// 退出只走托盘菜单，保证窗口 Hide 不杀进程。
+/// 应用生命周期：由 Program.Main 完成单实例检查后启动（入口见 Program.cs，不再使用 App.xaml）。
+/// /show 冷启动走首帧直出路径：先呈现画板，WinForms 托盘/自愈/更新检查全部延后至首帧渲染完成后执行。
 /// </summary>
-public partial class App : System.Windows.Application
+public partial class App : Application
 {
-    private Mutex? _singleInstance;
-    private EventWaitHandle? _activateEvent;
+    private readonly Mutex _singleInstance;
+    private readonly EventWaitHandle _activateEvent;
+    private readonly string[] _startupArgs;
     private RegisteredWaitHandle? _activateWait;
     private MainWindow _main = null!;
-    private NotifyIcon _tray = null!;
+    private TrayHost? _tray;
+
+    public App(Mutex singleInstance, EventWaitHandle activateEvent, string[] startupArgs)
+    {
+        _singleInstance = singleInstance;
+        _activateEvent = activateEvent;
+        _startupArgs = startupArgs;
+        ShutdownMode = ShutdownMode.OnExplicitShutdown; // 常驻托盘：不随窗口关闭而退出，仅托盘菜单「退出」结束进程
+    }
 
     protected override void OnStartup(StartupEventArgs e)
     {
-        _singleInstance = new Mutex(initiallyOwned: true, @"Local\JieDraw.Instance", out var isNew);
-        if (!isNew)
-        {
-            // 已有实例在跑：通过命名事件把它唤起到前台，然后自己退出
-            try
-            {
-                using var evt = EventWaitHandle.OpenExisting(@"Local\JieDraw.Activate");
-                evt.Set();
-                AppLog.Log("second instance -> activated existing");
-            }
-            catch { }
-            Shutdown();
-            return;
-        }
-        _activateEvent = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\JieDraw.Activate");
-
         base.OnStartup(e);
 
         DispatcherUnhandledException += (_, args) =>
@@ -47,40 +41,65 @@ public partial class App : System.Windows.Application
         };
 
         var settings = SettingsStore.Load();
+        bool showNow = _startupArgs.Contains("/show", StringComparer.OrdinalIgnoreCase);
+        StartupTiming.Log($"settings loaded (showNow={showNow})");
 
-        // 预创建窗口：Show()+Hide() 同帧完成 —— SourceInitialized 走完整创建流程，
-        // 热键/消息钩子挂接可靠；ShowInTaskbar=False 且未渲染即隐藏，启动无闪烁
-        _main = new MainWindow(settings);
-        _main.Show();
-        _main.Hide();
-
-        InitTray(settings.Hotkey);
-        if (_main.HotkeyConfigured && !_main.HotkeyRegistered)
+        _main = new MainWindow(settings, deferNonEssential: showNow);
+        StartupTiming.Log("main window constructed");
+        if (showNow)
         {
-            _tray.BalloonTipTitle = "捷画 JieDraw";
-            _tray.BalloonTipText = $"热键 {settings.Hotkey} 注册失败（可能被占用）。" +
-                                   "可点击托盘菜单「设置…」更换热键。";
-            _tray.ShowBalloonTip(5000);
+            // /show 快捷键唤醒：直接呈现画板（省去 Show→Hide→BeginInvoke 往返与同步加载 WinForms 托盘）
+            _main.ShowCanvas();
+            StartupTiming.Log("canvas shown (/show)");
+        }
+        else
+        {
+            // 常驻托盘启动：Show()+Hide() 同帧完成，保证 SourceInitialized 挂好全局热键且无闪烁
+            _main.Show();
+            _main.Hide();
+            StartupTiming.Log("resident (hotkey ready)");
         }
 
         WatchActivate();
+
+        // 将 WinForms 托盘、唤醒器、更新检查、自启自愈延后至首帧空闲时执行，避免阻塞画板首显
         Dispatcher.InvokeAsync(() =>
         {
+            EnsureTray(settings);
+            if (settings.WakeHotkey) WakeShortcutHelper.Ensure(settings.Hotkey);
             CheckUpdateAsync(settings.UpdateUrl);
             AutoStartHelper.EnsureCurrentPath();
-            if (settings.WakeHotkey) WakeShortcutHelper.Ensure(settings.Hotkey);
-        }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
-        AppLog.Log($"startup ok, hotkey={settings.Hotkey}");
+            StartupTiming.Log("tray + wake helper + self-heal done");
+            AppLog.Log($"startup ok, hotkey={settings.Hotkey}"); // 顺带把缓存的启动耗时行落盘
+        }, DispatcherPriority.ApplicationIdle);
+    }
 
-        // /show 参数（来自快捷键唤醒的 .lnk）：冷启动直接弹画板而非仅驻托盘
-        if (e.Args.Contains("/show", StringComparer.OrdinalIgnoreCase))
-            Dispatcher.BeginInvoke(() => { try { _main.ShowCanvas(); } catch { } });
+    /// <summary>独立方法隔离 TrayHost/WinForms 类型加载，确保 /show 首帧前不加载 WinForms 与 GDI+。</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void EnsureTray(AppSettings settings)
+    {
+        if (_tray is not null) return;
+        _tray = new TrayHost(
+            settings.Hotkey,
+            onToggle: Toggle,
+            onAnnotate: OpenAnnotate,
+            onOpenSaveFolder: () => Dispatcher.BeginInvoke(() => _main.OpenSaveFolder()),
+            onOpenSettings: OpenSettings,
+            onExit: () => Dispatcher.BeginInvoke(Shutdown));
+
+        if (_main.HotkeyConfigured && !_main.HotkeyRegistered)
+        {
+            _tray.ShowBalloon(
+                "捷画 JieDraw",
+                $"热键 {settings.Hotkey} 注册失败（可能被占用）。可点击托盘菜单「设置…」更换热键。",
+                5000);
+        }
     }
 
     /// <summary>后台线程等待激活事件（二次启动时由新实例触发）。</summary>
     private void WatchActivate()
     {
-        _activateWait = ThreadPool.RegisterWaitForSingleObject(_activateEvent!, (_, _) =>
+        _activateWait = ThreadPool.RegisterWaitForSingleObject(_activateEvent, (_, _) =>
         {
             Dispatcher.BeginInvoke(() => _main.ShowCanvas());
         }, null, Timeout.Infinite, executeOnlyOnce: false);
@@ -114,9 +133,10 @@ public partial class App : System.Windows.Application
                     AppLog.Log($"update available: {ver} (current {cur}) -> {url}");
                     Dispatcher.BeginInvoke(() =>
                     {
-                        _tray.BalloonTipTitle = "捷画 JieDraw";
-                        _tray.BalloonTipText = $"发现新版本 {ver}（当前 {cur.ToString(3)}）。下载地址：{url}";
-                        _tray.ShowBalloonTip(6000);
+                        _tray?.ShowBalloon(
+                            "捷画 JieDraw",
+                            $"发现新版本 {ver}（当前 {cur.ToString(3)}）。下载地址：{url}",
+                            6000);
                     });
                 }
                 else
@@ -129,32 +149,6 @@ public partial class App : System.Windows.Application
                 AppLog.Log("update check failed: " + ex.Message);
             }
         });
-    }
-
-    private void InitTray(string hotkey)
-    {
-        _tray = new NotifyIcon
-        {
-            Icon = IconFactory.TrayIcon,
-            Text = "捷画 JieDraw（" + hotkey + "）",
-            Visible = true
-        };
-
-        var menu = new ContextMenuStrip();
-        menu.Items.Add("打开画板（" + hotkey + "）", null, (_, _) => Toggle());
-        menu.Items.Add("屏幕批注", null, (_, _) => OpenAnnotate());
-        menu.Items.Add("打开保存目录", null, (_, _) => Dispatcher.BeginInvoke(() => _main.OpenSaveFolder()));
-        menu.Items.Add("设置…", null, (_, _) => OpenSettings());
-        menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("退出", null, (_, _) => Shutdown());
-
-        _tray.ContextMenuStrip = menu;
-        // 左键单击 = 显示/隐藏画板（Windows 惯例）；右键 = 菜单。
-        // 不再挂 DoubleClick：单击已切换，双击会触发两次互相抵消
-        _tray.MouseClick += (_, e) =>
-        {
-            if (e.Button == MouseButtons.Left) Toggle();
-        };
     }
 
     /// <summary>托盘屏幕批注入口。</summary>
@@ -176,31 +170,24 @@ public partial class App : System.Windows.Application
     });
 
     /// <summary>热键变更后刷新托盘提示与菜单文案（空串 = 已停用热键）。</summary>
-    public void RefreshTrayText(string hotkey)
-    {
-        _tray.Text = string.IsNullOrEmpty(hotkey) ? "捷画 JieDraw（热键已停用）" : "捷画 JieDraw（" + hotkey + "）";
-        if (_tray.ContextMenuStrip?.Items.Count > 0 && _tray.ContextMenuStrip.Items[0] is ToolStripMenuItem openItem)
-            openItem.Text = string.IsNullOrEmpty(hotkey) ? "打开画板" : "打开画板（" + hotkey + "）";
-    }
+    public void RefreshTrayText(string hotkey) => _tray?.RefreshHotkeyText(hotkey);
 
     private void Toggle() => Dispatcher.BeginInvoke(() => _main.ToggleFromHotkey());
 
     protected override void OnExit(ExitEventArgs e)
     {
-        // 统一退出清理：无论从托盘「退出」还是画布 ✕ 触发 Shutdown 都走这里
-        // （单实例互斥退出的路径上 _main/_tray 尚未创建，需判空）
         try
         {
-            if (_tray is not null) { _tray.Visible = false; _tray.Dispose(); }
+            _tray?.Dispose();
             _main?.ShutdownCleanup();
         }
         catch
         {
             // 退出路径尽力清理
         }
-        _singleInstance?.Dispose();
+        _singleInstance.Dispose();
         _activateWait?.Unregister(null);
-        _activateEvent?.Dispose();
+        _activateEvent.Dispose();
         base.OnExit(e);
     }
 }

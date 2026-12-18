@@ -15,15 +15,33 @@ public static class AppLog
     {
         try
         {
-            Directory.CreateDirectory(SettingsStore.Dir);
-            var path = Path.Combine(SettingsStore.Dir, "trace.log");
-            RotateIfNeeded(path);
-            File.AppendAllText(path, $"{DateTime.Now:HH:mm:ss.fff} {msg}\r\n");
+            // 启动耗时行一直缓存在内存里，随下一次真正的写入一并落盘（保持时间顺序）
+            Append(StartupTiming.Drain() + $"{DateTime.Now:HH:mm:ss.fff} {msg}\r\n");
         }
         catch
         {
             // 日志永不抛出
         }
+    }
+
+    /// <summary>把缓存的启动耗时行写入 trace.log（供首帧之后主动冲刷；无内容时不产生任何 IO）。</summary>
+    internal static void FlushStartupTiming()
+    {
+        var pending = StartupTiming.Drain();
+        if (pending.Length == 0) return;
+        try { Append(pending); }
+        catch
+        {
+            // 日志永不抛出
+        }
+    }
+
+    private static void Append(string text)
+    {
+        Directory.CreateDirectory(SettingsStore.Dir);
+        var path = Path.Combine(SettingsStore.Dir, "trace.log");
+        RotateIfNeeded(path);
+        File.AppendAllText(path, text);
     }
 
     private static void RotateIfNeeded(string path)

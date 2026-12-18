@@ -131,6 +131,52 @@
             <Setter Property="Focusable" Value="False" />
         </Style>
 
+        <!-- 图形拆分按钮 · 左半：用当前图形绘制。与模式芯片同属 GroupName=mode，选中态 = 正在使用图形工具 -->
+        <ControlTemplate x:Key="ShapeMainTpl" TargetType="RadioButton">
+            <Border x:Name="bd" Background="Transparent" CornerRadius="6,0,0,6" Padding="5,3,3,3">
+                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+            </Border>
+            <ControlTemplate.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter TargetName="bd" Property="Background" Value="#3A3D42" />
+                </Trigger>
+                <Trigger Property="IsChecked" Value="True">
+                    <Setter TargetName="bd" Property="Background" Value="#4A4E55" />
+                </Trigger>
+            </ControlTemplate.Triggers>
+        </ControlTemplate>
+
+        <Style x:Key="ShapeMain" TargetType="RadioButton">
+            <Setter Property="Template" Value="{StaticResource ShapeMainTpl}" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Focusable" Value="False" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+        </Style>
+
+        <!-- 图形拆分按钮 · 右半 ▾：打开图形菜单。Background 走模板绑定，菜单打开期间由代码置按下色 -->
+        <ControlTemplate x:Key="ShapeMenuTpl" TargetType="Button">
+            <Border x:Name="bd" Background="{TemplateBinding Background}" CornerRadius="0,6,6,0" Padding="2,3,6,3">
+                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+            </Border>
+            <ControlTemplate.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter TargetName="bd" Property="Background" Value="#3A3D42" />
+                </Trigger>
+                <Trigger Property="IsPressed" Value="True">
+                    <Setter TargetName="bd" Property="Background" Value="#4A4E55" />
+                </Trigger>
+            </ControlTemplate.Triggers>
+        </ControlTemplate>
+
+        <Style x:Key="ShapeMenuBtn" TargetType="Button">
+            <Setter Property="Template" Value="{StaticResource ShapeMenuTpl}" />
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="Foreground" Value="#E8EAED" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Focusable" Value="False" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+        </Style>
+
         <Style x:Key="Txt" TargetType="TextBlock">
             <Setter Property="Foreground" Value="#E8EAED" />
             <Setter Property="FontSize" Value="13" />
@@ -145,7 +191,7 @@
             </Grid.RowDefinitions>
 
             <!-- 顶部工具栏（两行，按功能分区）：
-                 上行 = 窗口级操作：标题+状态 | 撤销/重做/清空 | ⚙ — □ ✕（Dock 右侧恒可见）
+                 上行 = 图形入口 | 标题+状态 | 底纹、撤销/重做/清空 | 批注/截图/复制区域/置顶/⚙ — □ ✕（Dock 右侧恒可见）
                  下行 = 绘图工具：颜色 | 粗细 | 六种模式 | 复制/粘贴/保存（WrapPanel 兜底换行） -->
             <Border Grid.Row="0"
                     Background="#202124"
@@ -155,30 +201,27 @@
                 <StackPanel>
                     <DockPanel Margin="10,5,8,4">
                         <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                            <!-- 快捷几何图形（与下行模式同属 GroupName=mode；按住 Shift 约束 45°/正方/正圆） -->
-                            <RadioButton x:Name="mShapeLine" Style="{StaticResource Chip}" Tag="shape_line" GroupName="mode"
-                                         Click="Mode_Click" ToolTip="直线 (Ctrl+7，按住 Shift 吸附 45°)"
-                                         AutomationProperties.AutomationId="mShapeLine">
-                                <Path Data="M 1,11 L 11,1" Stroke="#E8EAED" StrokeThickness="1.5"
-                                      StrokeStartLineCap="Round" StrokeEndLineCap="Round" Width="12" Height="12" />
-                            </RadioButton>
-                            <RadioButton x:Name="mShapeArrow" Style="{StaticResource Chip}" Tag="shape_arrow" GroupName="mode"
-                                         Click="Mode_Click" Margin="1,0,0,0" ToolTip="箭头 (Ctrl+8，按住 Shift 吸附 45°)"
-                                         AutomationProperties.AutomationId="mShapeArrow">
-                                <Path Data="M 1,11 L 11,1 M 5,1 L 11,1 L 11,7" Stroke="#E8EAED" StrokeThickness="1.5"
-                                      StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" Width="12" Height="12" />
-                            </RadioButton>
-                            <RadioButton x:Name="mShapeRect" Style="{StaticResource Chip}" Tag="shape_rect" GroupName="mode"
-                                         Click="Mode_Click" Margin="1,0,0,0" ToolTip="矩形 (Ctrl+9，按住 Shift 画正方形)"
-                                         AutomationProperties.AutomationId="mShapeRect">
-                                <Path Data="M 1.5,2.5 L 10.5,2.5 L 10.5,9.5 L 1.5,9.5 Z" Stroke="#E8EAED" StrokeThickness="1.4"
-                                      StrokeLineJoin="Round" Width="12" Height="12" />
-                            </RadioButton>
-                            <RadioButton x:Name="mShapeEllipse" Style="{StaticResource Chip}" Tag="shape_ellipse" GroupName="mode"
-                                         Click="Mode_Click" Margin="1,0,0,0" ToolTip="椭圆 (Ctrl+0，按住 Shift 画正圆)"
-                                         AutomationProperties.AutomationId="mShapeEllipse">
-                                <Ellipse Width="11" Height="9" Stroke="#E8EAED" StrokeThickness="1.4" />
-                            </RadioButton>
+                            <!-- 图形：带名字的拆分按钮（与下行模式同属 GroupName=mode），代表「当前绘图工具」：
+                                 9 种拖拽图形之一、文字、或序号标记。左半 = 直接用当前工具；右半 ▾ = 展开菜单换别的
+                                 （直线/箭头/双向箭头/矩形/圆角矩形/椭圆/三角形/菱形/五角星/文字/序号标记，底部选图形样式）。
+                                 v0.4 是四个无文字的小图标混在窗口按钮里，认不出是绘图工具，所以合并成一个有名字的入口。
+                                 放第一行是因为第二行在 700 DIP 宽的窗口下只剩 9 DIP 余量，塞不下带文字的按钮 -->
+                            <StackPanel x:Name="shapeChip" Orientation="Horizontal">
+                                <RadioButton x:Name="mShape" Style="{StaticResource ShapeMain}" GroupName="mode" Click="ShapeChip_Click"
+                                             AutomationProperties.AutomationId="mShape">
+                                    <StackPanel Orientation="Horizontal">
+                                        <ContentControl x:Name="ShapeChipIcon" Width="12" Height="12" VerticalAlignment="Center"
+                                                        Focusable="False" IsTabStop="False" />
+                                        <TextBlock x:Name="ShapeChipLabel" Text="图形" Style="{StaticResource Txt}" Margin="3,0,0,0" />
+                                    </StackPanel>
+                                </RadioButton>
+                                <Button x:Name="btnShapeMenu" Style="{StaticResource ShapeMenuBtn}" Click="ShapeMenu_Click"
+                                        ToolTip="选择图形…" AutomationProperties.AutomationId="btnShapeMenu">
+                                    <Path Data="M 0,0 L 3,3 L 6,0" Width="6" Height="3" Stretch="None"
+                                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                          StrokeThickness="1.3" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" />
+                                </Button>
+                            </StackPanel>
 
                             <Button x:Name="btnBg" Style="{StaticResource Btn}" FontFamily="Segoe MDL2 Assets" FontSize="12"
                                     Content="&#xE80A;" Click="CycleBg_Click" Margin="4,0,0,0"
@@ -200,7 +243,7 @@
 
                             <Border Width="1" Height="22" Background="#3C4043" Margin="6,0" />
 
-                            <!-- 屏幕批注 / 截图 / 置顶 / 设置 / 窗口控制 -->
+                            <!-- 屏幕批注 / 截图 / 复制区域 / 置顶 / 设置 / 窗口控制 -->
                             <Button Style="{StaticResource Btn}" FontFamily="Segoe MDL2 Assets" FontSize="12"
                                     Content="&#xE70F;" Click="Annotate_Click"
                                     AutomationProperties.AutomationId="btnAnnotate"
@@ -208,7 +251,16 @@
                             <Button Style="{StaticResource Btn}" FontFamily="Segoe MDL2 Assets" FontSize="12"
                                     Content="&#xE722;" Click="Screenshot_Click"
                                     AutomationProperties.AutomationId="btnScreenshot"
-                                    ToolTip="屏幕截图到画布（拖出区域，截完自动放进画布标注）" />
+                                    ToolTip="屏幕截图到画布（拖出区域，截完自动放进画布标注；截的是屏幕上的其它内容，画板会先收起）" />
+                            <!-- 复制区域：虚线框图标，描边跟随按钮前景色（待拖框时前台置蓝表示激活） -->
+                            <Button x:Name="btnCopyRegion" Style="{StaticResource Btn}" Margin="2,0,0,0"
+                                    Click="CopyRegion_Click"
+                                    ToolTip="复制区域到剪贴板：在画布上拖出矩形，框内画面直接变成图片 (Ctrl+Shift+C，Esc 取消)"
+                                    AutomationProperties.AutomationId="btnCopyRegion">
+                                <Rectangle Width="13" Height="13" StrokeThickness="1.2"
+                                           StrokeDashArray="3,2" StrokeDashCap="Round"
+                                           Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
+                            </Button>
                             <ToggleButton x:Name="btnPin" Style="{StaticResource WinToggle}"
                                           FontFamily="Segoe MDL2 Assets" FontSize="12" Margin="2,0,0,0"
                                           Content="&#xE718;"
@@ -327,6 +379,18 @@
             <Path x:Name="ShapePreviewPath" Grid.Row="1"
                   StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
                   Visibility="Collapsed" IsHitTestVisible="False" />
+            <!-- 文字工具的输入框：覆盖在画布之上，所以点进框里不会触发画布的鼠标处理。
+                 落笔时文字被渲染成高清位图元素，位置和大小与这里看到的一致 -->
+            <Border x:Name="TextEntryBox" Grid.Row="1" Visibility="Collapsed" MinWidth="24"
+                    HorizontalAlignment="Left" VerticalAlignment="Top"
+                    Background="#00FFFFFF" BorderBrush="#1A73E8" BorderThickness="1" CornerRadius="2"
+                    Padding="2,1" Focusable="False">
+                <TextBox x:Name="TextEntry" AcceptsReturn="True" TextWrapping="NoWrap"
+                         BorderThickness="0" Background="Transparent" Padding="0" FontSize="26"
+                         VerticalScrollBarVisibility="Disabled" HorizontalScrollBarVisibility="Disabled"
+                         AutomationProperties.AutomationId="textEntry"
+                         CaretBrush="{Binding Foreground, RelativeSource={RelativeSource Self}}" />
+            </Border>
         </Grid>
     </Border>
 </Window>

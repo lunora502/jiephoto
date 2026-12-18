@@ -17,12 +17,17 @@
     <!-- R2R 预编译可加速冷启动，但需联网拉 Crossgen2 包；离线环境构建失败时移除此行。
          本应用常驻托盘、冷启动一次性，默认不开启。<PublishReadyToRun>true</PublishReadyToRun> -->
     <ApplicationIcon>Assets\icon.ico</ApplicationIcon>
-    <Version>0.4.0</Version>
+    <Version>0.5.0</Version>
+    <StartupObject>JieDraw.Program</StartupObject>
   </PropertyGroup>
   <ItemGroup>
     <!-- 图标：exe 图标用 ApplicationIcon；运行时托盘/窗口经 pack:// 读取需 Resource -->
     <Resource Include="Assets\icon.ico" />
     <Resource Include="Assets\icon-256.png" />
+    <!-- 原生热键唤醒器（tools/build-wake.ps1 由 src\JieDrawWake\main.rs 生成）：随发布产物放到 JieDraw.exe 同目录 -->
+    <None Update="Assets\JieDrawWake.exe" CopyToOutputDirectory="PreserveNewest" Link="JieDrawWake.exe" />
+    <!-- 无窗口回归 test/headless 直接调用内部实现（不弹窗、不注入输入、不碰剪贴板） -->
+    <InternalsVisibleTo Include="JieDraw.HeadlessTests" />
   </ItemGroup>
 
 </Project>

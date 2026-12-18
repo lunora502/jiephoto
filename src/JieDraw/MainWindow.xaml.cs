@@ -9,6 +9,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Ink;
@@ -39,6 +40,30 @@ public partial class MainWindow : Window
     private SelTool _selTool = SelTool.None;
     private ShapeKind _shapeTool = ShapeKind.None;
 
+    /// <summary>点击落位类工具（文字 / 序号标记），与图形拖拽工具、选择工具互斥。</summary>
+    private enum ElementTool { None, Text, Marker }
+    private ElementTool _elementTool;
+
+    /// <summary>「图形」按钮当前代表的工具标签（shape_* / text / marker；默认矩形，之后 = 上次用过的）：
+    /// 点按钮左半直接用它，点 ▾ 才换别的。</summary>
+    private string _chipTag = ShapeCatalog.DefaultTag;
+    /// <summary>图形落笔样式（只对拖拽图形有意义；填充/虚线/高亮落成位图元素）。</summary>
+    private ShapeStyle _shapeStyle = ShapeStyle.Outline;
+    private bool _textEntryActive;
+    private ShapeMenu _shapeMenu = null!;
+    private static readonly Brush ShapeMenuOpenBrush = CreateFrozenBrush(0x4A, 0x4E, 0x55); // 菜单打开期间 ▾ 保持按下色
+
+    private static Brush CreateFrozenBrush(byte r, byte g, byte b)
+    {
+        var brush = new SolidColorBrush(Color.FromRgb(r, g, b));
+        brush.Freeze();
+        return brush;
+    }
+
+    /// <summary>「复制区域」待拖框状态：画布变十字光标，下一次拖框即把框内画面以图片复制进剪贴板，用完/取消后回到之前的工具。</summary>
+    private bool _copyRegionArmed;
+    private string _copyRegionReturnTag = "ink"; // 进入前所在的工具（Mode_Click 的 Tag），用完原样回去
+
     // 框选/点选/图形的鼠标状态
     private bool _marqueeActive;   // 框选橡皮筋拖拽中
     private bool _clickTracking;   // 点选按下跟踪中
@@ -53,13 +78,15 @@ public partial class MainWindow : Window
     };
 
     /// <summary>色板预设色（2 行 × 9 列网格按行填充的前 17 格，末格为自定义颜色）。
-    /// Hex 统一大写，直接与 settings.json 的 PenColor 比对；原有 5 色的值保持不变以兼容旧设置。</summary>
-    private static readonly (string Hex, string Name)[] Palette =
+    /// 预存 RGB 字节以省去启动时 17 次 ColorConverter TypeConverter 反射解析；Hex 统一大写以兼容旧设置。</summary>
+    private static readonly (string Hex, string Name, byte R, byte G, byte B)[] Palette =
     {
-        ("#1A1A1A", "墨黑"), ("#6B7280", "深灰"), ("#FFFFFF", "白色"), ("#E5484D", "朱红"),
-        ("#F59E0B", "橙"), ("#EAB308", "黄"), ("#92400E", "棕"), ("#EC4899", "粉"), ("#D946EF", "洋红"),
-        ("#8B5CF6", "紫"), ("#6366F1", "靛蓝"), ("#3B82F6", "蓝"), ("#1E40AF", "深蓝"),
-        ("#38BDF8", "天蓝"), ("#06B6D4", "青"), ("#2E9E5B", "绿"), ("#84CC16", "草绿"),
+        ("#1A1A1A", "墨黑", 0x1A, 0x1A, 0x1A), ("#6B7280", "深灰", 0x6B, 0x72, 0x80), ("#FFFFFF", "白色", 0xFF, 0xFF, 0xFF),
+        ("#E5484D", "朱红", 0xE5, 0x48, 0x4D), ("#F59E0B", "橙",   0xF5, 0x9E, 0x0B), ("#EAB308", "黄",   0xEA, 0xB3, 0x08),
+        ("#92400E", "棕",   0x92, 0x40, 0x0E), ("#EC4899", "粉",   0xEC, 0x48, 0x99), ("#D946EF", "洋红", 0xD9, 0x46, 0xEF),
+        ("#8B5CF6", "紫",   0x8B, 0x5C, 0xF6), ("#6366F1", "靛蓝", 0x63, 0x66, 0xF1), ("#3B82F6", "蓝",   0x3B, 0x82, 0xF6),
+        ("#1E40AF", "深蓝", 0x1E, 0x40, 0xAF), ("#38BDF8", "天蓝", 0x38, 0xBD, 0xF8), ("#06B6D4", "青",   0x06, 0xB6, 0xD4),
+        ("#2E9E5B", "绿",   0x2E, 0x9E, 0x5B), ("#84CC16", "草绿", 0x84, 0xCC, 0x16),
     };
     private readonly List<RadioButton> _colorRadios = new(); // 预设色块 + 自定义格（同组互斥）
 
@@ -67,15 +94,16 @@ public partial class MainWindow : Window
     // 两项加固：
     // 1) _restoring 防重入：还原快照替换 Strokes/Children 期间触发的事件不再入栈
     // 2) 300ms 静默期合并：橡皮分割一条笔迹会产生一串事件，按"变更前"状态合并为一个撤销单元
-    private sealed record ImageEntry(BitmapSource Source, double Left, double Top, double Width, double Height);
+    /// <summary>Number = 序号标记的数字（其它图片为 null）：撤销/重做/草稿恢复后靠它接着编号。</summary>
+    private sealed record ImageEntry(BitmapSource Source, double Left, double Top, double Width, double Height, int? Number = null);
     private sealed record CanvasSnapshot(StrokeCollection Strokes, List<ImageEntry> Images);
-    private sealed record DraftImageMeta(string File, double Left, double Top, double Width, double Height);
 
     private readonly Stack<CanvasSnapshot> _undoStack = new();
     private readonly Stack<CanvasSnapshot> _redoStack = new();
     private const int MaxUndoDepth = 500;
     private bool _restoring;
     private bool _draftDirty;
+    private bool _draftRestored;
     private CanvasSnapshot? _burstBase;
     private CanvasSnapshot? _transformBase;
     private readonly DispatcherTimer _burstTimer;
@@ -84,12 +112,11 @@ public partial class MainWindow : Window
     /// 不从事件参数反推（e.Added 实例与集合元素不一致，Remove 会静默失效导致基线错位）。</summary>
     private CanvasSnapshot _lastStable = new(new StrokeCollection(), new List<ImageEntry>());
 
-    public MainWindow(AppSettings settings)
+    public MainWindow(AppSettings settings, bool deferNonEssential = false)
     {
         InitializeComponent();
         _settings = settings;
 
-        Icon = IconFactory.WindowIcon;
         RestoreWindowBounds();
         ApplyDrawingAttributes();
         UpdateEraserShape();
@@ -103,7 +130,21 @@ public partial class MainWindow : Window
         // 事件挂接与草稿恢复必须在全部定时器就绪之后：
         // RestoreDraft 的 Add 会触发 StrokesChanged → OnStrokesChanged 用到 _burstTimer
         HookStrokesChanged();
-        RestoreDraft();
+        if (deferNonEssential)
+        {
+            // /show 极速冷启动路径：首帧先画出来，图标解码与草稿磁盘读取延后到 Loaded（数毫秒后无缝补上）
+            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
+            {
+                Icon = IconFactory.WindowIcon;
+                RestoreDraft();
+                StartupTiming.Log("draft restored (deferred)");
+            });
+        }
+        else
+        {
+            Icon = IconFactory.WindowIcon;
+            RestoreDraft();
+        }
         Ink.SelectionMoving += (_, _) => CaptureTransformBase();
         Ink.SelectionResizing += (_, _) => CaptureTransformBase();
         Ink.SelectionMoved += (_, _) => CommitTransform();
@@ -113,6 +154,9 @@ public partial class MainWindow : Window
         Ink.PreviewMouseLeftButtonDown += Ink_PreviewMouseLeftButtonDown;
         Ink.PreviewMouseMove += Ink_PreviewMouseMove;
         Ink.PreviewMouseLeftButtonUp += Ink_PreviewMouseLeftButtonUp;
+        Ink.PreviewMouseRightButtonDown += Ink_PreviewMouseRightButtonDown;
+        Ink.LostMouseCapture += Ink_LostMouseCapture;
+        TextEntry.PreviewKeyDown += TextEntry_PreviewKeyDown;
 
         // 滚轮（光标在画布上）：循环切换粗细档位，免去来回点工具栏
         PreviewMouseWheel += OnPreviewWheel;
@@ -124,6 +168,8 @@ public partial class MainWindow : Window
         _statusTimer.Tick += (_, _) => { StatusText.Text = ""; _statusTimer.Stop(); };
 
         BuildPalette();
+        BuildShapeMenu();
+        UpdateToolChip();
         ApplyCanvasBackground();
         SelectInitialUiState();
         UpdateMaximizeGlyph(); // RestoreWindowBounds 可能已恢复最大化状态
@@ -145,7 +191,7 @@ public partial class MainWindow : Window
             if (child.Source is not BitmapSource bs) continue;
             var r = GetElementRect(child);
             if (r.Width > 0 && r.Height > 0)
-                list.Add(new ImageEntry(bs, r.Left, r.Top, r.Width, r.Height));
+                list.Add(new ImageEntry(bs, r.Left, r.Top, r.Width, r.Height, child.Tag as int?));
         }
         return list;
     }
@@ -253,7 +299,7 @@ public partial class MainWindow : Window
 
             Ink.Children.Clear();
             foreach (var entry in snapshot.Images)
-                Ink.Children.Add(CreateCanvasImage(entry.Source, entry.Left, entry.Top, entry.Width, entry.Height));
+                Ink.Children.Add(CreateCanvasImage(entry.Source, entry.Left, entry.Top, entry.Width, entry.Height, entry.Number));
 
             _lastStable = CaptureSnapshot();               // 还原也是一种稳定态，刷新基线
         }
@@ -417,6 +463,9 @@ public partial class MainWindow : Window
     /// <summary>收起画板（保存窗口几何 + 笔迹草稿）。</summary>
     private void HideCanvas()
     {
+        if (_shapeMenu.IsOpen) _shapeMenu.IsOpen = false; // 菜单是独立弹出窗，画板收起后不会自己消失
+        FinishTextEntry(commit: true); // 正在输入的文字先落笔
+        if (_copyRegionArmed) CancelCopyRegion(""); // 收起即结束待拖框状态，避免再唤出时十字光标悬而未决
         Hide();
         SaveWindowBounds();
         SaveDraft();
@@ -431,7 +480,7 @@ public partial class MainWindow : Window
     /// <summary>收起/退出时把笔迹与画布图片序列化到草稿目录，下次启动自动恢复（"随手记"不断线）。</summary>
     private void SaveDraft()
     {
-        if (!_draftDirty) return;
+        if (!_draftRestored || !_draftDirty) return;
         _draftTimer.Stop();
         try
         {
@@ -468,7 +517,7 @@ public partial class MainWindow : Window
             enc.Frames.Add(BitmapFrame.Create(entry.Source));
             using (var fs = File.Create(fullPath)) enc.Save(fs);
             keepFiles.Add(fileName);
-            metas.Add(new DraftImageMeta(fileName, entry.Left, entry.Top, entry.Width, entry.Height));
+            metas.Add(new DraftImageMeta(fileName, entry.Left, entry.Top, entry.Width, entry.Height, entry.Number));
         }
 
         foreach (var f in Directory.GetFiles(DraftImagesDir))
@@ -476,18 +525,20 @@ public partial class MainWindow : Window
             if (!keepFiles.Contains(Path.GetFileName(f)))
                 try { File.Delete(f); } catch { }
         }
-        File.WriteAllText(DraftImagesMetaPath, JsonSerializer.Serialize(metas));
+        File.WriteAllText(DraftImagesMetaPath, JsonSerializer.Serialize(metas, AppJsonContext.Default.ListDraftImageMeta));
     }
 
     private void RestoreDraft()
     {
+        if (_draftRestored) return;
+        _draftRestored = true;
         _restoring = true;
         try
         {
             int imgCount = 0;
             if (File.Exists(DraftImagesMetaPath))
             {
-                var metas = JsonSerializer.Deserialize<List<DraftImageMeta>>(File.ReadAllText(DraftImagesMetaPath));
+                var metas = JsonSerializer.Deserialize(File.ReadAllText(DraftImagesMetaPath), AppJsonContext.Default.ListDraftImageMeta);
                 if (metas is not null)
                 {
                     foreach (var m in metas)
@@ -496,7 +547,7 @@ public partial class MainWindow : Window
                         if (!File.Exists(path)) continue;
                         var bs = ClipboardImageHelper.TryLoadFromFile(path);
                         if (bs is null) continue;
-                        Ink.Children.Add(CreateCanvasImage(bs, m.Left, m.Top, m.Width, m.Height));
+                        Ink.Children.Add(CreateCanvasImage(bs, m.Left, m.Top, m.Width, m.Height, m.Number));
                         imgCount++;
                     }
                 }
@@ -535,7 +586,7 @@ public partial class MainWindow : Window
     /// <summary>按当前模式（笔/荧光笔）+ 设置的色/粗细生成 DrawingAttributes。</summary>
     private void ApplyDrawingAttributes()
     {
-        var color = (Color)ColorConverter.ConvertFromString(_settings.PenColor);
+        var color = TryParseColor(_settings.PenColor) ?? Color.FromRgb(0x1A, 0x1A, 0x1A);
         if (_mode == DrawMode.Marker)
         {
             // 荧光笔：半透明叠加、矩形笔尖、随粗细档位放大、不吃压感
@@ -587,19 +638,20 @@ public partial class MainWindow : Window
     {
         var darkEdge = new SolidColorBrush(Color.FromRgb(0x5F, 0x63, 0x68));
         darkEdge.Freeze();
+        var swatchStyle = (Style)FindResource("Swatch");
         for (int i = 0; i < Palette.Length; i++)
         {
-            var (hex, name) = Palette[i];
-            var color = (Color)ColorConverter.ConvertFromString(hex);
+            var (hex, name, r, g, b) = Palette[i];
+            var color = Color.FromRgb(r, g, b);
             var fill = new SolidColorBrush(color);
             fill.Freeze();
             var dot = new System.Windows.Shapes.Ellipse { Width = 14, Height = 14, Fill = fill };
             // 近黑色在深色工具栏上看不见，补一圈细描边
-            if ((0.299 * color.R + 0.587 * color.G + 0.114 * color.B) / 255 < 0.08)
+            if ((0.299 * r + 0.587 * g + 0.114 * b) / 255 < 0.08)
                 dot.Stroke = darkEdge;
             var rb = new RadioButton
             {
-                Style = (Style)FindResource("Swatch"),
+                Style = swatchStyle,
                 GroupName = "color", // 与粗细档（GroupName=size）分开：同父容器下无 GroupName 的 RadioButton 会被当成一组互斥
                 Tag = hex,
                 ToolTip = name,
@@ -634,11 +686,43 @@ public partial class MainWindow : Window
             : $"自定义色 {cCustom.Tag}（点击选用；已选中时再点可更换）";
     }
 
+    /// <summary>零反射快速解析 #RRGGBB / #AARRGGBB（启动热路径不触发 ColorConverter TypeConverter），其余格式回落 ColorConverter。</summary>
     private static Color? TryParseColor(string? s)
     {
-        try { return (Color)ColorConverter.ConvertFromString(s ?? ""); }
+        if (string.IsNullOrEmpty(s)) return null;
+        if (s[0] == '#')
+        {
+            if (s.Length == 7
+                && TryHexByte(s, 1, out var r)
+                && TryHexByte(s, 3, out var g)
+                && TryHexByte(s, 5, out var b))
+                return Color.FromRgb(r, g, b);
+            if (s.Length == 9
+                && TryHexByte(s, 1, out var a)
+                && TryHexByte(s, 3, out var r2)
+                && TryHexByte(s, 5, out var g2)
+                && TryHexByte(s, 7, out var b2))
+                return Color.FromArgb(a, r2, g2, b2);
+        }
+        try { return (Color)ColorConverter.ConvertFromString(s); }
         catch { return null; }
     }
+
+    private static bool TryHexByte(string s, int offset, out byte value)
+    {
+        int hi = HexVal(s[offset]), lo = HexVal(s[offset + 1]);
+        if (hi < 0 || lo < 0) { value = 0; return false; }
+        value = (byte)((hi << 4) | lo);
+        return true;
+    }
+
+    private static int HexVal(char c) => c switch
+    {
+        >= '0' and <= '9' => c - '0',
+        >= 'A' and <= 'F' => c - 'A' + 10,
+        >= 'a' and <= 'f' => c - 'a' + 10,
+        _ => -1
+    };
 
     private static System.Drawing.Color ToDrawingColor(Color c) =>
         System.Drawing.Color.FromArgb(c.R, c.G, c.B);
@@ -732,7 +816,10 @@ public partial class MainWindow : Window
     /// <summary>切换到指定模式并同步芯片选中态（工具栏点击与 Ctrl+1..0 快捷键共用）。</summary>
     private void ApplyMode(string tag)
     {
+        DisarmCopyRegion(); // 切到任何工具都结束「复制区域」的待拖框状态；光标与编辑模式随后由本方法重设
         EndMarquee();
+        FinishTextEntry(commit: true); // 切工具时正在输入的文字先落笔（空输入则丢弃）
+        _elementTool = ElementTool.None;
         switch (tag)
         {
             case "erase":
@@ -763,30 +850,33 @@ public partial class MainWindow : Window
                 Ink.EditingMode = InkCanvasEditingMode.Select; // 内建套索圈选
                 mLasso.IsChecked = true;
                 break;
-            case "shape_line":
-            case "shape_arrow":
-            case "shape_rect":
-            case "shape_ellipse":
-                _selTool = SelTool.None;
-                _shapeTool = tag switch
-                {
-                    "shape_line" => ShapeKind.Line,
-                    "shape_arrow" => ShapeKind.Arrow,
-                    "shape_rect" => ShapeKind.Rect,
-                    _ => ShapeKind.Ellipse
-                };
-                ClearSelection();
-                Ink.EditingMode = InkCanvasEditingMode.None;
-                Ink.Cursor = Cursors.Cross;
-                (tag switch
-                {
-                    "shape_line" => mShapeLine,
-                    "shape_arrow" => mShapeArrow,
-                    "shape_rect" => mShapeRect,
-                    _ => mShapeEllipse
-                }).IsChecked = true;
-                break;
             default:
+                // 图形标签（shape_line 等，含今后在 ShapeCatalog 登记的新图形）统一走目录
+                if (ShapeCatalog.Find(tag) is { } shape)
+                {
+                    _selTool = SelTool.None;
+                    _shapeTool = shape.Kind;
+                    _chipTag = shape.Tag; // 快捷键/临时工具恢复选到的工具，同样成为「图形」按钮的当前工具
+                    UpdateToolChip();
+                    ClearSelection();
+                    Ink.EditingMode = InkCanvasEditingMode.None;
+                    Ink.Cursor = Cursors.Cross;
+                    mShape.IsChecked = true;
+                    break;
+                }
+                if (tag == ShapeCatalog.TextTag || tag == ShapeCatalog.MarkerTag)
+                {
+                    _selTool = SelTool.None;
+                    _shapeTool = ShapeKind.None;
+                    _elementTool = tag == ShapeCatalog.TextTag ? ElementTool.Text : ElementTool.Marker;
+                    _chipTag = tag;
+                    UpdateToolChip();
+                    ClearSelection();
+                    Ink.EditingMode = InkCanvasEditingMode.None; // 内建墨迹/选择处理全部让位给点击落位
+                    Ink.Cursor = _elementTool == ElementTool.Text ? Cursors.IBeam : Cursors.Cross;
+                    mShape.IsChecked = true;
+                    break;
+                }
                 _selTool = SelTool.None;
                 _shapeTool = ShapeKind.None;
                 Ink.Cursor = null;
@@ -798,10 +888,172 @@ public partial class MainWindow : Window
         }
     }
 
+    // ---------- 图形入口（拆分按钮 + 图形菜单） ----------
+
+    private static readonly (ShapeStyle Style, string Name)[] ShapeStyles =
+    {
+        (ShapeStyle.Outline, "描边"), (ShapeStyle.Filled, "填充"), (ShapeStyle.Dashed, "虚线"), (ShapeStyle.Highlight, "高亮"),
+    };
+    private readonly List<RadioButton> _styleChips = new();
+
+    /// <summary>图形菜单：目录里的 9 种图形 + 文字 + 序号标记（同一个按钮的入口），每项 = 图标 + 名称 + 快捷键。
+    /// 样式与条目生成走 ShapeMenuFactory（与屏幕批注层共用），底部的「样式」选择与操作提示通过 Tag 交给菜单模板。</summary>
+    private void BuildShapeMenu()
+    {
+        _shapeMenu = ShapeMenuFactory.Create(shapeChip, PickShape, BuildShapeMenuFooter());
+        // 文字 / 序号与图形同属这个按钮（左半 = 用当前工具），上方留一点间距与图形区分
+        var text = ShapeMenuFactory.AddItem(_shapeMenu, ShapeCatalog.TextTag, "文字",
+            "文字：在画布上点击后输入，Enter 落笔（Shift+Enter 换行），Esc 取消");
+        text.Margin = new Thickness(0, 5, 0, 0);
+        ShapeMenuFactory.AddItem(_shapeMenu, ShapeCatalog.MarkerTag, "序号标记",
+            "序号标记：在画布上点击放置自动编号的圆圈标记");
+        _shapeMenu.Opened += ShapeMenu_Opened;
+        _shapeMenu.Closed += ShapeMenu_Closed;
+    }
+
+    /// <summary>菜单底部（由模板显示）：分隔线 + 「样式」四选一 + 两行操作提示。样式芯片点了只改样式，不关菜单。</summary>
+    private UIElement BuildShapeMenuFooter()
+    {
+        var panel = new StackPanel();
+        panel.Children.Add(new Border { Height = 1, Background = ShapeMenuFactory.LineBrush, Margin = new Thickness(8, 5, 8, 4) });
+
+        var row = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(8, 0, 8, 0) };
+        row.Children.Add(new TextBlock
+        {
+            Text = "样式", Foreground = ShapeMenuFactory.DimBrush, FontSize = 12,
+            VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(2, 0, 6, 0)
+        });
+        foreach (var (style, name) in ShapeStyles)
+        {
+            var chip = new RadioButton
+            {
+                Style = ShapeMenuFactory.StyleChipStyle,
+                GroupName = "shapeStyle",
+                Content = name,
+                Tag = style,
+                IsChecked = style == _shapeStyle,
+                ToolTip = style switch
+                {
+                    ShapeStyle.Filled => "填充：实心图形（直线类仍为描边）",
+                    ShapeStyle.Dashed => "虚线：虚线轮廓",
+                    ShapeStyle.Highlight => "高亮：半透明色块，压在内容上做重点标注（直线类仍为描边）",
+                    _ => "描边：与手绘笔迹相同的墨迹轮廓"
+                }
+            };
+            chip.Click += ShapeStyleChip_Click;
+            _styleChips.Add(chip);
+            row.Children.Add(chip);
+        }
+        panel.Children.Add(row);
+        panel.Children.Add(ShapeMenuFactory.CreateHint());
+        return panel;
+    }
+
+    /// <summary>图形菜单本体与菜单项（无窗口回归用：不打开菜单即可核对条目、离屏渲染外观）。</summary>
+    internal ContextMenu ShapeMenu => _shapeMenu;
+    internal IReadOnlyList<object> ShapeMenuItems => _shapeMenu.Items.Cast<object>().ToList();
+
+    internal ShapeStyle ShapeStyle => _shapeStyle;
+
+    /// <summary>选用一种落笔样式（菜单底部的样式芯片与无窗口回归共用）。</summary>
+    internal void SetShapeStyle(ShapeStyle style)
+    {
+        var chip = _styleChips.First(c => Equals(c.Tag, style));
+        chip.IsChecked = true;
+        ShapeStyleChip_Click(chip, new RoutedEventArgs());
+    }
+
+    private void ShapeStyleChip_Click(object sender, RoutedEventArgs e)
+    {
+        _shapeStyle = (ShapeStyle)((FrameworkElement)sender).Tag;
+        UpdateToolChip();
+        Flash("图形样式：" + ShapeStyleRules.Name(_shapeStyle));
+    }
+
+    private void ShapeMenu_Opened(object? sender, RoutedEventArgs e)
+    {
+        btnShapeMenu.Background = ShapeMenuOpenBrush;
+        foreach (var item in _shapeMenu.Items.OfType<MenuItem>())
+            item.IsChecked = (string?)item.Tag == _chipTag;
+    }
+
+    private void ShapeMenu_Closed(object? sender, RoutedEventArgs e)
+    {
+        btnShapeMenu.ClearValue(Control.BackgroundProperty);
+        // 菜单是独立的弹出窗口，键盘焦点在它那里。关闭后若焦点没有自己回到画板窗口（图形按钮都不可聚焦，WPF 未必会还），
+        // Esc / Ctrl+Z 等窗口级快捷键就会失灵——等弹出窗口销毁、窗口重新激活之后（Background 优先级）再检查并补一次焦点。
+        // 画板已收起、或焦点已被别的程序拿走（窗口非活动）时不动。
+        Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+        {
+            if (!IsVisible || !IsActive) return;
+            var focused = Keyboard.FocusedElement as Visual;
+            if (focused is not null
+                && ReferenceEquals(PresentationSource.FromVisual(focused), PresentationSource.FromVisual(this)))
+                return; // WPF 已经把焦点还回来了
+            try { Focus(); } catch { }
+        }));
+    }
+
+    private void ShapeMenu_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_shapeMenu.IsOpen) _shapeMenu.IsOpen = true;
+    }
+
+    /// <summary>「图形」按钮左半：直接用当前工具（图形 / 文字 / 序号）。</summary>
+    private void ShapeChip_Click(object sender, RoutedEventArgs e) => PickShape(_chipTag);
+
+    /// <summary>选用一种工具：成为「图形」按钮的当前工具并立即进入，状态栏提示怎么用（图形含 Shift 约束说明）。
+    /// 按钮左半、菜单项与 Ctrl+7/8/9/0 共用。</summary>
+    internal void PickShape(string tag)
+    {
+        if (!ShapeCatalog.IsToolTag(tag)) return;
+        ApplyMode(tag);
+        Flash(ShapeCatalog.Find(tag)?.Hint
+              ?? (_elementTool == ElementTool.Text ? "文字：点击画布输入，Enter 落笔，Esc 取消" : "序号标记：点击画布放置，自动编号"));
+    }
+
+    /// <summary>「图形」按钮的名字、图标、提示与 UIA 名称随当前工具（图形 / 文字 / 序号）变化。</summary>
+    private void UpdateToolChip()
+    {
+        var info = ShapeCatalog.Describe(_chipTag);
+        ShapeChipIcon.Content = ShapeCatalog.CreateIcon(_chipTag, 12);
+        ShapeChipLabel.Text = info.Label;
+        // 图形样式不是描边时提示里带上，免得落笔成色块却不知道为什么
+        var styleNote = ShapeCatalog.Find(_chipTag) is not null && _shapeStyle != ShapeStyle.Outline
+            ? $"（{ShapeStyleRules.Name(_shapeStyle)}）"
+            : "";
+        mShape.ToolTip = $"{info.Label}：{info.Name}{styleNote}（点击直接使用；点右侧 ▾ 换其它）";
+        // 图形用「图形：矩形」；文字 / 序号本身就是工具名
+        System.Windows.Automation.AutomationProperties.SetName(mShape,
+            ShapeCatalog.Find(_chipTag) is not null ? $"图形：{info.Name}" : info.Name);
+    }
+
     // ---------- 框选 / 点选 / 快捷几何图形 ----------
 
     private void Ink_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
+        if (_copyRegionArmed)
+        {
+            e.Handled = true;
+            _pressPoint = e.GetPosition(Ink);
+            _marqueeActive = true;
+            Ink.CaptureMouse();
+            UpdateMarquee(_pressPoint, _pressPoint);
+            MarqueeRect.Visibility = Visibility.Visible;
+            return;
+        }
+
+        if (_elementTool != ElementTool.None)
+        {
+            // 文字 / 序号：点击落位。上一次还在输入的文字先落笔，再在点击处开始新的
+            e.Handled = true;
+            var at = e.GetPosition(Ink);
+            FinishTextEntry(commit: true);
+            if (_elementTool == ElementTool.Text) BeginTextEntry(at);
+            else PlaceMarker(at);
+            return;
+        }
+
         if (_shapeTool != ShapeKind.None)
         {
             e.Handled = true;
@@ -837,6 +1089,12 @@ public partial class MainWindow : Window
 
     private void Ink_PreviewMouseMove(object sender, MouseEventArgs e)
     {
+        if (_copyRegionArmed)
+        {
+            if (_marqueeActive) UpdateMarquee(_pressPoint, e.GetPosition(Ink));
+            return;
+        }
+
         if (_shapeDrawing)
         {
             UpdateShapePreview(_pressPoint, e.GetPosition(Ink));
@@ -848,28 +1106,25 @@ public partial class MainWindow : Window
 
     private void Ink_PreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
     {
+        if (_copyRegionArmed)
+        {
+            if (!_marqueeActive) return;
+            _marqueeActive = false;
+            Ink.ReleaseMouseCapture();
+            MarqueeRect.Visibility = Visibility.Collapsed;
+            var bmp = FinishCopyRegion(_pressPoint, e.GetPosition(Ink));
+            if (bmp is not null)
+                CopyBitmapToClipboard(bmp, $"已复制区域 {bmp.PixelWidth}×{bmp.PixelHeight} 到剪贴板");
+            return;
+        }
+
         if (_shapeDrawing)
         {
             _shapeDrawing = false;
             Ink.ReleaseMouseCapture();
             ShapePreviewPath.Visibility = Visibility.Collapsed;
             ShapePreviewPath.Data = null;
-
-            var p = e.GetPosition(Ink);
-            var shift = Keyboard.Modifiers.HasFlag(ModifierKeys.Shift);
-            var color = TryParseColor(_settings.PenColor) ?? Color.FromRgb(0x1A, 0x1A, 0x1A);
-            var stroke = ShapeStrokeBuilder.BuildStroke(_shapeTool, _pressPoint, p, color, _settings.PenSize, shift);
-            if (stroke is not null)
-            {
-                CommitBurst();
-                var before = CaptureSnapshot();
-                _restoring = true;
-                try { Ink.Strokes.Add(stroke); }
-                finally { _restoring = false; }
-                PushUndoSnapshot(before, "shape-" + _shapeTool.ToString().ToLowerInvariant());
-                _lastStable = CaptureSnapshot();
-                ScheduleDraftSave();
-            }
+            CommitShapeDrag(_pressPoint, e.GetPosition(Ink), Keyboard.Modifiers.HasFlag(ModifierKeys.Shift));
             return;
         }
 
@@ -1002,13 +1257,152 @@ public partial class MainWindow : Window
         return false;
     }
 
+    /// <summary>图形拖拽结束：按当前图形工具与样式落笔，作为一个撤销单元；拖得太小（误触）不加。返回是否落笔。
+    /// 描边 = 原生墨迹 Stroke；填充 / 虚线 / 高亮 = 高清位图元素（外扩半支笔，位置与描边落笔对齐）。</summary>
+    internal bool CommitShapeDrag(Point start, Point end, bool shift)
+    {
+        if (_shapeTool == ShapeKind.None) return false;
+        var color = TryParseColor(_settings.PenColor) ?? Color.FromRgb(0x1A, 0x1A, 0x1A);
+
+        if (ShapeStyleRules.UsesElement(_shapeTool, _shapeStyle))
+        {
+            var constrained = ShapeStrokeBuilder.ConstrainEnd(_shapeTool, start, end, shift);
+            var box = new Rect(start, constrained);
+            // 与墨迹落笔相同的最小尺寸门槛：框类 2 DIP，直线类长度 3 DIP（水平/竖直的直线外接框有一边是 0）
+            bool tooSmall = ShapeStrokeBuilder.IsLinear(_shapeTool)
+                ? box.Width * box.Width + box.Height * box.Height < 9.0
+                : box.Width < 2.0 || box.Height < 2.0;
+            if (tooSmall) return false;
+            var element = CanvasElementFactory.RenderShape(_shapeTool, _shapeStyle, color, _settings.PenSize, start, constrained, out var elementRect);
+            AddCanvasElement(element, elementRect, "shape-" + _shapeTool.ToString().ToLowerInvariant());
+            return true;
+        }
+
+        var stroke = ShapeStrokeBuilder.BuildStroke(_shapeTool, start, end, color, _settings.PenSize, shift);
+        if (stroke is null) return false;
+
+        CommitBurst();
+        var before = CaptureSnapshot();
+        _restoring = true;
+        try { Ink.Strokes.Add(stroke); }
+        finally { _restoring = false; }
+        PushUndoSnapshot(before, "shape-" + _shapeTool.ToString().ToLowerInvariant());
+        _lastStable = CaptureSnapshot();
+        ScheduleDraftSave();
+        return true;
+    }
+
+    /// <summary>把一张位图按给定的画布矩形作为图片元素放进画布，作为一个撤销单元（填充类图形 / 文字 / 序号共用）。</summary>
+    private void AddCanvasElement(BitmapSource bitmap, Rect rect, string reason, int? number = null)
+    {
+        CommitBurst();
+        var before = CaptureSnapshot();
+        Ink.Children.Add(CreateCanvasImage(bitmap, rect.Left, rect.Top, rect.Width, rect.Height, number));
+        PushUndoSnapshot(before, reason);
+        _lastStable = CaptureSnapshot();
+        ScheduleDraftSave();
+    }
+
+    /// <summary>文字字号随笔的粗细档位：细/中/粗 → 21 / 26 / 36。</summary>
+    private double TextFontSize => 16 + _settings.PenSize * 2.5;
+
+    private double PixelsPerDip => VisualTreeHelper.GetDpi(this).PixelsPerDip;
+
+    // ---------- 文字 ----------
+
+    /// <summary>文字工具下点击画布：在点击处打开输入框并聚焦。</summary>
+    internal void BeginTextEntry(Point p)
+    {
+        var color = TryParseColor(_settings.PenColor) ?? Color.FromRgb(0x1A, 0x1A, 0x1A);
+        double fontSize = TextFontSize;
+        TextEntry.FontSize = fontSize;
+        TextEntry.Foreground = new SolidColorBrush(color);
+        TextEntry.Text = "";
+
+        // 输入框整体留在画布内，长行不超出右缘
+        double x = Math.Clamp(p.X, 0, Math.Max(0, Ink.ActualWidth - 60));
+        double y = Math.Clamp(p.Y, 0, Math.Max(0, Ink.ActualHeight - fontSize * 1.6));
+        TextEntryBox.Margin = new Thickness(x, y, 0, 0);
+        TextEntryBox.MaxWidth = Math.Max(60, Ink.ActualWidth - x - 6);
+        TextEntryBox.Visibility = Visibility.Visible;
+        _textEntryActive = true;
+        Keyboard.Focus(TextEntry);
+        Flash("输入文字：Enter 落笔，Shift+Enter 换行，Esc 取消");
+    }
+
+    /// <summary>结束文字输入：commit=true 且有内容时把文字落成图片元素（位置、大小与输入框里看到的一致）。返回是否落笔。</summary>
+    internal bool FinishTextEntry(bool commit)
+    {
+        if (!_textEntryActive) return false;
+        _textEntryActive = false;
+        var text = commit ? TextEntry.Text.TrimEnd() : "";
+        var origin = TextEntryBox.Margin;
+        double fontSize = TextEntry.FontSize;
+        TextEntryBox.Visibility = Visibility.Collapsed;
+        if (text.Length == 0) return false;
+
+        var color = TryParseColor(_settings.PenColor) ?? Color.FromRgb(0x1A, 0x1A, 0x1A);
+        var bitmap = CanvasElementFactory.RenderText(text, color, fontSize, PixelsPerDip, out double w, out double h);
+        // 输入框里文字的起点 = 框左上角 + (边框 1 + 内边距 2, 边框 1 + 内边距 1)；位图四周又有 2 的留白，两者相抵
+        AddCanvasElement(bitmap, new Rect(origin.Left + 1, origin.Top, w, h), "text");
+        return true;
+    }
+
+    internal bool TextEntryActive => _textEntryActive;
+
+    /// <summary>输入框里的按键，在输入框自己的预览阶段处理（先于输入框内部对 Enter 的默认处理，否则会被它先吃掉）。
+    /// 输入法组字期间的按键 Key 是 Key.ImeProcessed，不是 Enter / Esc，所以打拼音时按 Enter 确认英文、
+    /// 按 Esc 取消候选都不会误触发落笔或取消。Enter 落笔，Shift+Enter 交给输入框换行。</summary>
+    private void TextEntry_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Escape)
+        {
+            FinishTextEntry(commit: false);
+            Flash("已取消文字输入");
+            e.Handled = true;
+        }
+        else if (e.Key == Key.Enter && Keyboard.Modifiers != ModifierKeys.Shift)
+        {
+            FinishTextEntry(commit: true);
+            e.Handled = true;
+        }
+    }
+
+    // ---------- 序号标记 ----------
+
+    /// <summary>序号工具下点击画布：在点击处放一个圆圈标记，编号 = 画布上现有标记的最大号 + 1（撤销/删除后号码自动让出）。返回编号。</summary>
+    internal int PlaceMarker(Point center)
+    {
+        if (_elementTool != ElementTool.Marker) return 0;
+        int number = 0;
+        foreach (var img in Ink.Children.OfType<System.Windows.Controls.Image>())
+            if (img.Tag is int n) number = Math.Max(number, n);
+        number++;
+
+        double diameter = 22 + _settings.PenSize * 1.5; // 细/中/粗 → 25 / 28 / 34
+        var color = TryParseColor(_settings.PenColor) ?? Color.FromRgb(0x1A, 0x1A, 0x1A);
+        var bitmap = CanvasElementFactory.RenderMarker(number, color, diameter, PixelsPerDip);
+        AddCanvasElement(bitmap, new Rect(center.X - diameter / 2.0, center.Y - diameter / 2.0, diameter, diameter), "marker", number);
+        return number;
+    }
+
+    /// <summary>拖拽中的实时预览，与最终落笔的样子一致：描边=线框，填充=实心，虚线=虚线框，高亮=半透明色块。</summary>
     private void UpdateShapePreview(Point start, Point current)
     {
         var shift = Keyboard.Modifiers.HasFlag(ModifierKeys.Shift);
         var color = TryParseColor(_settings.PenColor) ?? Color.FromRgb(0x1A, 0x1A, 0x1A);
-        ShapePreviewPath.Stroke = new SolidColorBrush(color);
+        bool asElement = ShapeStyleRules.UsesElement(_shapeTool, _shapeStyle);
+        bool highlight = asElement && _shapeStyle == ShapeStyle.Highlight;
+        bool solid = asElement && !highlight;
+        ShapePreviewPath.Stroke = highlight ? null : new SolidColorBrush(color);
         ShapePreviewPath.StrokeThickness = _settings.PenSize;
-        ShapePreviewPath.Data = ShapeStrokeBuilder.BuildPreviewGeometry(_shapeTool, start, current, _settings.PenSize, shift);
+        ShapePreviewPath.StrokeDashArray = solid && _shapeStyle == ShapeStyle.Dashed
+            ? CanvasElementFactory.DashPattern(_settings.PenSize)
+            : null;
+        ShapePreviewPath.Fill = highlight
+            ? new SolidColorBrush(Color.FromArgb(0x60, color.R, color.G, color.B))
+            : solid ? new SolidColorBrush(color) : null;
+        ShapePreviewPath.Data = ShapeStrokeBuilder.BuildPreviewGeometry(_shapeTool, start, current, _settings.PenSize, shift, forFill: asElement && !(_shapeStyle == ShapeStyle.Dashed));
     }
 
     private void UpdateMarquee(Point a, Point b)
@@ -1030,12 +1424,19 @@ public partial class MainWindow : Window
         if (Ink.IsMouseCaptured) Ink.ReleaseMouseCapture();
     }
 
-    /// <summary>回到对应的绘制模式（保持当前笔种或图形模式，退出选择/橡皮避免拦截画笔输入）。</summary>
+    /// <summary>拖拽中鼠标捕获被拿走（Alt+Tab、系统弹窗等）后不会再收到松开事件：结束本次拖拽，别在画布上留一个幽灵框。
+    /// 正常松开时各处都是先清标志再 ReleaseMouseCapture，所以正常流程不会走到这里。</summary>
+    private void Ink_LostMouseCapture(object sender, MouseEventArgs e)
+    {
+        if (_shapeDrawing || _marqueeActive) EndMarquee();
+    }
+
+    /// <summary>回到对应的绘制模式（保持当前笔种、图形或点击类工具，退出选择/橡皮避免拦截画笔输入）。</summary>
     private void EnsureInkMode()
     {
         EndMarquee();
         _selTool = SelTool.None;
-        if (_shapeTool != ShapeKind.None) return; // 图形模式下改色只更新线条色，不跳回手绘笔
+        if (_shapeTool != ShapeKind.None || _elementTool != ElementTool.None) return; // 图形/文字/序号模式下改色只更新颜色，不跳回手绘笔
         Ink.Cursor = null;
         if (Ink.EditingMode == InkCanvasEditingMode.Ink) return;
         (_mode == DrawMode.Marker ? mMarker : mPen).IsChecked = true;
@@ -1273,16 +1674,18 @@ public partial class MainWindow : Window
         }
     }
 
-    /// <summary>创建按 InkCanvas 坐标定位的图片子元素（InkCanvas 原生支持选择/拖动/8向缩放）。</summary>
+    /// <summary>创建按 InkCanvas 坐标定位的图片子元素（InkCanvas 原生支持选择/拖动/8向缩放）。
+    /// number = 序号标记的数字，存进 Tag 供快照与再次编号使用。</summary>
     private static System.Windows.Controls.Image CreateCanvasImage(
-        BitmapSource bs, double left, double top, double width, double height)
+        BitmapSource bs, double left, double top, double width, double height, int? number = null)
     {
         var img = new System.Windows.Controls.Image
         {
             Source = bs,
             Width = width,
             Height = height,
-            Stretch = Stretch.Fill
+            Stretch = Stretch.Fill,
+            Tag = number
         };
         InkCanvas.SetLeft(img, left);
         InkCanvas.SetTop(img, top);
@@ -1545,12 +1948,22 @@ public partial class MainWindow : Window
     protected override void OnPreviewKeyDown(KeyEventArgs e)
     {
         base.OnPreviewKeyDown(e);
+        if (_textEntryActive) return; // 文字输入期间快捷键都归输入框（Ctrl+Z/V、Enter、Esc 在输入框自己的 KeyDown 里处理）
         if (e.Key == Key.Escape)
         {
-            if (_shapeDrawing || _marqueeActive)
+            if (_shapeMenu.IsOpen)
+                _shapeMenu.IsOpen = false; // 图形菜单打开时 Esc 只关菜单，不收起画板
+            else if (_copyRegionArmed)
+                CancelCopyRegion("已取消复制区域");
+            else if (_shapeDrawing || _marqueeActive)
                 EndMarquee(); // 拖拽中按 Esc 只取消本次框选/图形，不收起画板
             else
                 HideCanvas();
+            e.Handled = true;
+        }
+        else if (e.Key == Key.C && Keyboard.Modifiers == (ModifierKeys.Control | ModifierKeys.Shift))
+        {
+            ToggleCopyRegion();
             e.Handled = true;
         }
         else if (e.Key == Key.S && Keyboard.Modifiers == ModifierKeys.Control)
@@ -1638,21 +2051,111 @@ public partial class MainWindow : Window
                 case Key.D4 or Key.NumPad4: ApplyMode("rect"); e.Handled = true; break;
                 case Key.D5 or Key.NumPad5: ApplyMode("click"); e.Handled = true; break;
                 case Key.D6 or Key.NumPad6: ApplyMode("lasso"); e.Handled = true; break;
-                case Key.D7 or Key.NumPad7: ApplyMode("shape_line"); e.Handled = true; break;
-                case Key.D8 or Key.NumPad8: ApplyMode("shape_arrow"); e.Handled = true; break;
-                case Key.D9 or Key.NumPad9: ApplyMode("shape_rect"); e.Handled = true; break;
-                case Key.D0 or Key.NumPad0: ApplyMode("shape_ellipse"); e.Handled = true; break;
+                case Key.D7 or Key.NumPad7: PickShape("shape_line"); e.Handled = true; break;
+                case Key.D8 or Key.NumPad8: PickShape("shape_arrow"); e.Handled = true; break;
+                case Key.D9 or Key.NumPad9: PickShape("shape_rect"); e.Handled = true; break;
+                case Key.D0 or Key.NumPad0: PickShape("shape_ellipse"); e.Handled = true; break;
             }
         }
     }
 
+    // ---------- 复制区域到剪贴板 ----------
+
+    private const double MinRegionDip = 3; // 小于此尺寸视为误触（单击），不复制
+
+    private void CopyRegion_Click(object sender, RoutedEventArgs e) => ToggleCopyRegion();
+
+    /// <summary>「复制区域」按钮与 Ctrl+Shift+C 共用：未进入则进入，已进入则取消。</summary>
+    private void ToggleCopyRegion()
+    {
+        if (_copyRegionArmed) CancelCopyRegion("已取消复制区域");
+        else ArmCopyRegion();
+    }
+
+    /// <summary>进入「复制区域」：画布变十字光标，下一次拖框即把框内画面以图片复制进剪贴板；用完或取消后回到之前的工具。</summary>
+    internal void ArmCopyRegion()
+    {
+        if (_copyRegionArmed) return;
+        EndMarquee();
+        _copyRegionReturnTag = CurrentModeTag();
+        _copyRegionArmed = true;
+        Ink.EditingMode = InkCanvasEditingMode.None; // 阻断内建墨迹/选择处理，鼠标全部交给预览事件
+        Ink.Cursor = Cursors.Cross;
+        btnCopyRegion.Foreground = new SolidColorBrush(Color.FromRgb(0x8A, 0xB4, 0xF8)); // 待拖框期间按钮高亮
+        Flash("拖框复制到剪贴板，Esc 取消");
+        AppLog.Log("copy region: armed (return=" + _copyRegionReturnTag + ")");
+    }
+
+    /// <summary>当前工具对应的模式标签（与 Mode_Click 的 Tag 同一套字符串），供临时工具用完后原样恢复。</summary>
+    private string CurrentModeTag() => _shapeTool != ShapeKind.None
+        ? ShapeCatalog.TagOf(_shapeTool)
+        : _elementTool switch
+        {
+            ElementTool.Text => ShapeCatalog.TextTag,
+            ElementTool.Marker => ShapeCatalog.MarkerTag,
+            _ => _selTool switch
+            {
+                SelTool.Rect => "rect",
+                SelTool.Click => "click",
+                SelTool.Lasso => "lasso",
+                _ => Ink.EditingMode == InkCanvasEditingMode.EraseByPoint ? "erase" : (_mode == DrawMode.Marker ? "marker" : "ink")
+            }
+        };
+
+    /// <summary>拖框松开：框内画面裁成图片并结束「复制区域」（回到之前的工具）。
+    /// 返回 null = 框太小（视为误触，保持待拖框）或画布未就绪。</summary>
+    internal BitmapSource? FinishCopyRegion(Point a, Point b)
+    {
+        if (!_copyRegionArmed) return null;
+        var rect = new Rect(a, b);
+        if (rect.Width < MinRegionDip || rect.Height < MinRegionDip) return null;
+        var bmp = RenderRegion(rect);
+        if (bmp is null) return null;
+        ExitCopyRegion();
+        AppLog.Log($"copy region: crop {bmp.PixelWidth}x{bmp.PixelHeight}px");
+        return bmp;
+    }
+
+    /// <summary>结束「复制区域」并回到进入前的工具。</summary>
+    private void ExitCopyRegion()
+    {
+        DisarmCopyRegion();
+        ApplyMode(_copyRegionReturnTag);
+    }
+
+    /// <summary>只解除待拖框状态与按钮高亮；工具、光标与编辑模式由调用方随后设置。</summary>
+    private void DisarmCopyRegion()
+    {
+        _copyRegionArmed = false;
+        btnCopyRegion.ClearValue(Control.ForegroundProperty); // 回落到样式默认色
+    }
+
+    private void CancelCopyRegion(string msg)
+    {
+        if (!_copyRegionArmed) return;
+        ExitCopyRegion();
+        AppLog.Log("copy region: cancelled");
+        if (msg.Length > 0) Flash(msg);
+    }
+
+    /// <summary>「复制区域」待拖框期间右键取消（与截图遮罩一致）。</summary>
+    private void Ink_PreviewMouseRightButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (!_copyRegionArmed) return;
+        e.Handled = true;
+        CancelCopyRegion("已取消复制区域");
+    }
+
     // ---------- 导出 ----------
+
+    /// <summary>当前窗口的 DIP → 物理像素变换（导出按它换算，高 DPI 下依然清晰）。</summary>
+    private Matrix DeviceTransform => PresentationSource.FromVisual(this)!.CompositionTarget!.TransformToDevice;
 
     /// <summary>按物理像素渲染画布（高 DPI 下导出依然清晰）。</summary>
     private RenderTargetBitmap? RenderCanvas()
     {
         if (Ink.ActualWidth < 1 || Ink.ActualHeight < 1) return null;
-        var m = PresentationSource.FromVisual(this)!.CompositionTarget!.TransformToDevice;
+        var m = DeviceTransform;
         var rtb = new RenderTargetBitmap(
             (int)Math.Ceiling(Ink.ActualWidth * m.M11),
             (int)Math.Ceiling(Ink.ActualHeight * m.M22),
@@ -1679,6 +2182,13 @@ public partial class MainWindow : Window
         }
         rtb.Render(dv);
         return rtb;
+    }
+
+    /// <summary>框内画面按物理像素裁出：与整画布导出同一份渲染（底纹/图片/笔迹，不含选择框），所见即所得。</summary>
+    private BitmapSource? RenderRegion(Rect region)
+    {
+        var full = RenderCanvas();
+        return full is null ? null : RegionCrop.Crop(full, region, DeviceTransform);
     }
 
     private void SavePng()
@@ -1763,6 +2273,7 @@ public partial class MainWindow : Window
                     data.SetImage(bitmap);
                     data.SetData("PNG", new MemoryStream(pngBytes), autoConvert: false);
                     Clipboard.SetDataObject(data, copy: true);
+                    AppLog.Log("clipboard: " + successMsg);
                     Flash(successMsg);
                     return;
                 }

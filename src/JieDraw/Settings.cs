@@ -1,7 +1,9 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Text.Encodings.Web;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace JieDraw;
 
@@ -38,9 +40,25 @@ public sealed class AppSettings
     public bool WinMaximized { get; set; }
 }
 
+/// <summary>草稿里的一张画布图片。Number = 序号标记的数字（普通图片为 null）。</summary>
+internal sealed record DraftImageMeta(string File, double Left, double Top, double Width, double Height, int? Number = null);
+
+/// <summary>编译期源生成 JSON 上下文：零运行时反射与动态代码生成，显著降低冷启动首帧耗时。</summary>
+[JsonSourceGenerationOptions(WriteIndented = true)]
+[JsonSerializable(typeof(AppSettings))]
+[JsonSerializable(typeof(List<DraftImageMeta>))]
+internal partial class AppJsonContext : JsonSerializerContext { }
+
 public static class SettingsStore
 {
-    public static string Dir =>
+    private static readonly AppJsonContext SaveContext = new(new JsonSerializerOptions
+    {
+        WriteIndented = true,
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping // + 号不被转义成 \uXXXX，保持文件人类可读
+    });
+
+    /// <summary>数据目录。无窗口回归（test/headless）经 InternalsVisibleTo 改指到临时目录，不碰真实的设置、草稿与日志。</summary>
+    public static string Dir { get; internal set; } =
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "JieDraw");
 
     private static string FilePath => Path.Combine(Dir, "settings.json");
@@ -51,7 +69,7 @@ public static class SettingsStore
         {
             if (File.Exists(FilePath))
             {
-                var s = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(FilePath));
+                var s = JsonSerializer.Deserialize(File.ReadAllText(FilePath), AppJsonContext.Default.AppSettings);
                 if (s is not null) return s;
             }
         }
@@ -67,13 +85,7 @@ public static class SettingsStore
         try
         {
             Directory.CreateDirectory(Dir);
-            // 宽松编码：+ 号等不被转义成 \uXXXX，保持文件人类可读、可直接手改
-            var opts = new JsonSerializerOptions
-            {
-                WriteIndented = true,
-                Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
-            };
-            File.WriteAllText(FilePath, JsonSerializer.Serialize(s, opts));
+            File.WriteAllText(FilePath, JsonSerializer.Serialize(s, SaveContext.AppSettings));
         }
         catch
         {

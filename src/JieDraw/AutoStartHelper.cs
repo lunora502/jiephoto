@@ -70,4 +70,17 @@ internal static class AutoStartHelper
             AppLog.Log("autostart failed: " + ex.Message);
         }
     }
+
+    /// <summary>通用 HKCU Run 值读写：唤醒器登录自启（JieDrawWake 项）与主程序自启共用，互不影响。</summary>
+    internal static void SetRunValue(string name, string command)
+    {
+        using var k = Registry.CurrentUser.CreateSubKey(RunKey);
+        k?.SetValue(name, command);
+    }
+
+    internal static void DeleteRunValue(string name)
+    {
+        using var k = Registry.CurrentUser.OpenSubKey(RunKey, writable: true);
+        k?.DeleteValue(name, throwOnMissingValue: false);
+    }
 }

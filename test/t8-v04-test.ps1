@@ -1,11 +1,14 @@
-# v0.4.0 full runtime E2E verification (ASCII only). Lock-aware for mouse/keyboard steps.
-# 1 version 0.4.0 + row-1/row-2 layout + narrow window (MinWidth 660 DIP) statusText non-overlap
+# v0.4.0 features (re-verified on every later build; version line tracks the current release). ASCII only. Lock-aware for mouse/keyboard steps.
+# 1 version (current release) + row-1/row-2 layout + narrow window (MinWidth 660 DIP) statusText non-overlap
 # 2 canvas background cycle (white -> grid -> dot -> dark -> white) persisted & exported
 # 3 transparent clipboard copy writes native PNG stream with actual alpha=0 transparent pixels
-# 4 Ctrl+7/8/9/0 shortcuts + ALL 4 shapes (line+Shift horizontal, ellipse+Shift circle, rect+color+segment hit-test, arrow+undo/redo)
+# 4 Ctrl+7/8/9/0 shortcuts + 4 classic shapes (line+Shift horizontal, ellipse+Shift circle, rect+color+segment hit-test, arrow+undo/redo)
+#   + the "shape" split button and its popup menu with the real mouse (4e)
+#   + shape style / text / marker tools with the real mouse and keyboard (4f): popup style chip, text box focus, Enter / Esc, marker clicks
 # 5 real OLE Drag & Drop of an image file onto canvas
 # 6 Open Save Folder via Ctrl+Shift+O (verifies Explorer opens save dir + trace log, then closes Explorer cleanly)
-# 7 AnnotateWindow full runtime: draw blue stroke -> undo -> redo -> erase -> pen -> draw -> toolbar Esc closes both windows
+# 7 AnnotateWindow full runtime: draw blue stroke -> undo -> redo -> erase -> pen -> draw -> shape menu (popup) -> arrow on screen
+#   -> undo/redo -> Esc on the open menu closes only the menu -> toolbar Esc closes both windows
 # 8 ScreenshotOverlayWindow full runtime: full virtual screen + live pixel size badge during drag + right-click cancel
 # 9 SettingsWindow hotkeyBox Backspace clears hotkey text
 param(
@@ -181,6 +184,108 @@ function Click-At([int]$x, [int]$y) {
   [T8]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
   Start-Sleep -Milliseconds 400
 }
+# Click, then park the mouse somewhere else at once so no tooltip pops up under the cursor
+function Click-At-Move([int]$x, [int]$y, [int]$mx, [int]$my) {
+  [void][T8]::SetCursorPos($x, $y)
+  Start-Sleep -Milliseconds 120
+  [T8]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
+  Start-Sleep -Milliseconds 60
+  [T8]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+  [void][T8]::SetCursorPos($mx, $my)
+  Start-Sleep -Milliseconds 350
+}
+# The "shape" split button (mShape) is the only shape entry since v0.5; its UIA name is "<tu xing> : <shape name>".
+# Chinese literals are built from char codes because Windows PowerShell 5.1 reads BOM-less UTF-8 scripts as ANSI.
+function Zh([int[]]$codes) { ($codes | ForEach-Object { [string][char]$_ }) -join "" }
+$zhLine = Zh @(0x76F4, 0x7EBF)
+$zhEllipse = Zh @(0x692D, 0x5706)
+$zhRect = Zh @(0x77E9, 0x5F62)
+$zhArrow = Zh @(0x7BAD, 0x5934)
+$zhTriangle = Zh @(0x4E09, 0x89D2, 0x5F62)
+function Assert-ShapeChip([IntPtr]$hwnd, [string]$wantShape, [string]$step) {
+  if (-not (Is-Selected $hwnd "mShape")) { throw "FAIL ${step}: shape chip (mShape) not selected" }
+  $name = (El $hwnd "mShape").Current.Name
+  if (-not $name.EndsWith($wantShape)) { throw "FAIL ${step}: shape chip shows [$name], wanted [$wantShape]" }
+}
+# The shape menu is a popup: a second top-level window of the process. It is found by its content (a menu item named
+# $itemName), so tooltips - which are popups too - never get in the way.
+function Get-OtherVisibleWindows([int]$procId, [IntPtr]$exclude) {
+  $script:t8wins = New-Object System.Collections.ArrayList
+  $cb = [T8+EnumProc]{ param($wnd, $l)
+    $w = 0
+    [void][T8]::GetWindowThreadProcessId($wnd, [ref]$w)
+    if ($w -eq $procId -and $wnd -ne $exclude -and [T8]::IsWindowVisible($wnd)) { [void]$script:t8wins.Add($wnd) }
+    return $true
+  }
+  [void][T8]::EnumWindows($cb, [IntPtr]::Zero)
+  return @($script:t8wins)
+}
+function Find-MenuItem([int]$procId, [IntPtr]$exclude, [string]$itemName) {
+  $cond = New-Object System.Windows.Automation.AndCondition(
+    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, $itemName)),
+    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::MenuItem)))
+  foreach ($wnd in (Get-OtherVisibleWindows $procId $exclude)) {
+    $found = [System.Windows.Automation.AutomationElement]::FromHandle($wnd).FindFirst(
+      [System.Windows.Automation.TreeScope]::Descendants, $cond)
+    if ($found -ne $null) { return $found }
+  }
+  return $null
+}
+function Wait-MenuItem([int]$procId, [IntPtr]$exclude, [string]$itemName, [bool]$want) {
+  for ($i = 0; $i -lt 20; $i++) {
+    Start-Sleep -Milliseconds 150
+    $found = Find-MenuItem $procId $exclude $itemName
+    if ($want -and $found -ne $null) { return $found }
+    if (-not $want -and $found -eq $null) { return $null }
+  }
+  throw "shape menu wait failed (want=$want, item=[$itemName])"
+}
+# Any named control inside a popup window of the process (menu items and style chips of both shape menus), found by
+# name + control type. Every non-popup window of the process goes into $exclude so their trees are not searched.
+function Find-PopupElement([int]$procId, [IntPtr[]]$exclude, [string]$name, $controlType) {
+  $cond = New-Object System.Windows.Automation.AndCondition(
+    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, $name)),
+    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, $controlType)))
+  $script:t8wins = New-Object System.Collections.ArrayList
+  $cb = [T8+EnumProc]{ param($wnd, $l)
+    $w = 0
+    [void][T8]::GetWindowThreadProcessId($wnd, [ref]$w)
+    if ($w -eq $procId -and ($exclude -notcontains $wnd) -and [T8]::IsWindowVisible($wnd)) { [void]$script:t8wins.Add($wnd) }
+    return $true
+  }
+  [void][T8]::EnumWindows($cb, [IntPtr]::Zero)
+  foreach ($wnd in $script:t8wins) {
+    $found = [System.Windows.Automation.AutomationElement]::FromHandle($wnd).FindFirst(
+      [System.Windows.Automation.TreeScope]::Descendants, $cond)
+    if ($found -ne $null) { return $found }
+  }
+  return $null
+}
+function Wait-PopupElement([int]$procId, [IntPtr[]]$exclude, [string]$name, $controlType, [bool]$want) {
+  for ($i = 0; $i -lt 20; $i++) {
+    Start-Sleep -Milliseconds 150
+    $found = Find-PopupElement $procId $exclude $name $controlType
+    if ($want -and $found -ne $null) { return $found }
+    if (-not $want -and $found -eq $null) { return $null }
+  }
+  throw "popup element wait failed (want=$want, name=[$name])"
+}
+# Real click on the canvas window's shape caret; the mouse is parked at ($mx, $my) so no tooltip pops up under it
+function Open-ShapeMenu([IntPtr]$hwnd, [int]$mx, [int]$my) {
+  $caret = (El $hwnd "btnShapeMenu").Current.BoundingRectangle
+  Click-At-Move ([int]($caret.X + $caret.Width / 2)) ([int]($caret.Y + $caret.Height / 2)) $mx $my
+}
+function Click-Element($el, [int]$mx, [int]$my) {
+  $r = $el.Current.BoundingRectangle
+  if ($r.IsEmpty -or $r.Width -le 0 -or $r.Height -le 0) { throw "FAIL: popup element has no on-screen rectangle" }
+  Click-At-Move ([int]($r.X + $r.Width / 2)) ([int]($r.Y + $r.Height / 2)) $mx $my
+}
+$zhText = Zh @(0x6587, 0x5B57)
+$zhNumber = Zh @(0x5E8F, 0x53F7, 0x6807, 0x8BB0)
+$zhFilled = Zh @(0x58AB, 0x5145)
+$zhOutline = Zh @(0x63CF, 0x8FB9)
+$menuItem = [System.Windows.Automation.ControlType]::MenuItem
+$radio = [System.Windows.Automation.ControlType]::RadioButton
 function Drag([int]$x0, [int]$y0, [int]$x1, [int]$y1, [bool]$shift = $false) {
   if ($shift) { [T8]::keybd_event(0x10, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 80 }
   [void][T8]::SetCursorPos($x0, $y0)
@@ -283,12 +388,12 @@ Set-Settings @{ PenColor = "#1A1A1A"; PenSize = 4; CanvasBackground = "white"; T
 $pair = Start-App; $proc = $pair[0]; $h = $pair[1]
 $locked = Test-Locked
 
-# --- 1. version 0.4.0 + row-1/row-2 layout + narrow window (MinWidth 660 DIP = 990px @ 150%) statusText room
+# --- 1. version (current release) + row-1/row-2 layout + narrow window (MinWidth 660 DIP = 990px @ 150%) statusText room
 $ver = (Get-Item $Exe).VersionInfo.FileVersion
-if ($ver -notlike "0.4.0*") { throw "FAIL 1: expected version 0.4.0, got $ver" }
+if ($ver -notlike "0.5.0*") { throw "FAIL 1: expected version 0.5.0, got $ver" }
 $wr = New-Object T8+RECT
 [void][T8]::GetWindowRect($h, [ref]$wr)
-foreach ($id in @("mShapeLine","mShapeArrow","mShapeRect","mShapeEllipse","btnBg")) {
+foreach ($id in @("mShape","btnShapeMenu","btnBg")) {
   $r = (El $h $id).Current.BoundingRectangle
   if ($r.IsEmpty -or $r.Right -gt $wr.R + 2) { throw "FAIL 1: $id missing or out of bounds" }
 }
@@ -299,13 +404,13 @@ if ($saveRight -gt $wr.R + 2) { throw "FAIL 1: row-2 overflows window ($saveRigh
 Start-Sleep -Milliseconds 350
 Press $h "btnBg"; Start-Sleep -Milliseconds 250
 $stRect = (El $h "statusText").Current.BoundingRectangle
-$lineRect = (El $h "mShapeLine").Current.BoundingRectangle
+$shapeRect = (El $h "mShape").Current.BoundingRectangle
 if ($stRect.Width -lt 100) { throw "FAIL 1: narrow-window statusText squished (width=$($stRect.Width))" }
-if ($stRect.Right -gt $lineRect.Left + 2) { throw "FAIL 1: narrow-window statusText overlaps mShapeLine ($($stRect.Right) > $($lineRect.Left))" }
+if ($stRect.Right -gt $shapeRect.Left + 2) { throw "FAIL 1: narrow-window statusText overlaps mShape ($($stRect.Right) > $($shapeRect.Left))" }
 # restore window width & cycle bg back to white (grid -> dot -> dark -> white)
 [void][T8]::SetWindowPos($h, [IntPtr]::Zero, $winX, $winY, $winW, $winH, 0x0004)
 Start-Sleep -Milliseconds 250
-Write-Host ("OK 1: version={0}, narrow-window statusText width={1:F0}px (clear of shapes), row-2 intact" -f $ver, $stRect.Width)
+Write-Host ("OK 1: version={0}, narrow-window statusText width={1:F0}px (clear of shape button), row-2 intact" -f $ver, $stRect.Width)
 
 # --- 2. canvas background cycle (already on grid from step 1 -> verify grid, dot, dark, white)
 if ((Get-Setting "CanvasBackground") -ne "grid") { throw "FAIL 2: expected grid" }
@@ -352,7 +457,8 @@ if ($locked) {
   $pair = Start-App; $proc = $pair[0]; $h = $pair[1]
 }
 
-# --- 4. Ctrl+7/8/9/0 shortcuts + ALL 4 shapes + Shift constraint + color preserves shape + segment hit-test + undo/redo
+# --- 4. Ctrl+7/8/9/0 shortcuts + 4 classic shapes + Shift constraint + color preserves shape + segment hit-test + undo/redo
+#        + the shape split button and its popup menu with the real mouse (4e)
 if ($locked) {
   Write-Host "SKIP 4: shape keyboard/mouse tests skipped on locked desktop"
 } else {
@@ -363,7 +469,7 @@ if ($locked) {
 
   # 4a: Ctrl+7 -> Line with Shift held snaps tilted drag (dx=200, dy=26) to strict horizontal
   Send-KeyCombo @(0x11) 0x37  # Ctrl+7
-  if (-not (Is-Selected $h "mShapeLine")) { throw "FAIL 4a: Ctrl+7 did not select mShapeLine" }
+  Assert-ShapeChip $h $zhLine "4a"
   Drag ($cx - 100) ($cy) ($cx + 100) ($cy + 26) $true
   $pngLine = Save-Latest $h
   $lb = Get-NonWhiteBBox $pngLine
@@ -374,7 +480,7 @@ if ($locked) {
   # 4b: Ctrl+0 -> Ellipse with Shift held turns non-square drag (160x80) into circle (W ~= H)
   Press $h "btnClear"; Start-Sleep -Milliseconds 300
   Send-KeyCombo @(0x11) 0x30  # Ctrl+0
-  if (-not (Is-Selected $h "mShapeEllipse")) { throw "FAIL 4b: Ctrl+0 did not select mShapeEllipse" }
+  Assert-ShapeChip $h $zhEllipse "4b"
   Drag ($cx - 80) ($cy - 80) ($cx + 80) ($cy) $true
   $pngEll = Save-Latest $h
   $eb = Get-NonWhiteBBox $pngEll
@@ -385,9 +491,9 @@ if ($locked) {
   # 4c: Ctrl+9 -> Rect, switch color keeps shape mode, segment point-select midpoint
   Press $h "btnClear"; Start-Sleep -Milliseconds 300
   Send-KeyCombo @(0x11) 0x39  # Ctrl+9
-  if (-not (Is-Selected $h "mShapeRect")) { throw "FAIL 4c: Ctrl+9 did not select mShapeRect" }
+  Assert-ShapeChip $h $zhRect "4c"
   Click-Chip $h "swatch_E5484D"
-  if (-not (Is-Selected $h "mShapeRect")) { throw "FAIL 4c: color click jumped out of mShapeRect" }
+  Assert-ShapeChip $h $zhRect "4c"
   Drag ($cx - 120) ($cy - 80) ($cx + 120) ($cy + 80) $false
   $pngRect = Save-Latest $h
   $rectInk = Count-NonWhite $pngRect
@@ -400,7 +506,7 @@ if ($locked) {
 
   # 4d: Ctrl+8 -> Arrow + Undo/Redo
   Send-KeyCombo @(0x11) 0x38  # Ctrl+8
-  if (-not (Is-Selected $h "mShapeArrow")) { throw "FAIL 4d: Ctrl+8 did not select mShapeArrow" }
+  Assert-ShapeChip $h $zhArrow "4d"
   Drag ($cx - 100) ($cy + 110) ($cx + 100) ($cy + 110) $false
   $pngBoth = Save-Latest $h
   $bothInk = Count-NonWhite $pngBoth
@@ -414,6 +520,124 @@ if ($locked) {
   $redoInk = Count-NonWhite (Save-Latest $h)
   if ($redoInk -lt $bothInk * 0.85) { throw "FAIL 4d: redo failed ($redoInk vs $bothInk)" }
   Write-Host "OK 4: Ctrl+7/8/9/0, Line+Shift ($($lb.W)x$($lb.H)), Ellipse+Shift ($($eb.W)x$($eb.H)), Rect+segment-hit, Arrow+Undo/Redo ($rectInk->$bothInk->$undoInk->$redoInk)"
+
+  # 4e: the shape split button + its popup menu, real mouse. This is the part the headless regression cannot reach:
+  #     the caret really opens a popup window, clicking an item picks that shape and closes it, keyboard focus comes
+  #     back to the canvas afterwards (Esc must hide it again), Esc on an open menu closes only the menu, and the left
+  #     half re-uses the current shape with one click without opening anything.
+  Press $h "btnClear"; Start-Sleep -Milliseconds 300
+  [void][T8]::SetCursorPos($cx, $cy); Start-Sleep -Milliseconds 600
+  [void](Wait-MenuItem $proc.Id $h $zhTriangle $false)
+  $caret = (El $h "btnShapeMenu").Current.BoundingRectangle
+  Click-At-Move ([int]($caret.X + $caret.Width / 2)) ([int]($caret.Y + $caret.Height / 2)) $cx $cy
+  $item = Wait-MenuItem $proc.Id $h $zhTriangle $true
+  $ir = $item.Current.BoundingRectangle
+  if ($ir.IsEmpty -or $ir.Width -le 0 -or $ir.Height -le 0) { throw "FAIL 4e: menu item has no on-screen rectangle" }
+  Click-At-Move ([int]($ir.X + $ir.Width / 2)) ([int]($ir.Y + $ir.Height / 2)) $cx $cy
+  [void](Wait-MenuItem $proc.Id $h $zhTriangle $false)
+  Assert-ShapeChip $h $zhTriangle "4e"
+  if (-not [T8]::IsWindowVisible($h)) { throw "FAIL 4e: canvas hidden after picking from the shape menu" }
+
+  # focus must be back on the canvas once the menu is closed: Esc hides it
+  [void][T8]::SetForegroundWindow($h); Start-Sleep -Milliseconds 250
+  Send-KeyCombo @() 0x1B
+  if ([T8]::IsWindowVisible($h)) { throw "FAIL 4e: Esc did not hide the canvas after using the shape menu" }
+  Toggle $h; Start-Sleep -Milliseconds 800
+  if (-not [T8]::IsWindowVisible($h)) { throw "FAIL 4e: canvas did not come back" }
+
+  # Esc on an open menu closes the menu only
+  $caret = (El $h "btnShapeMenu").Current.BoundingRectangle
+  Click-At-Move ([int]($caret.X + $caret.Width / 2)) ([int]($caret.Y + $caret.Height / 2)) $cx $cy
+  [void](Wait-MenuItem $proc.Id $h $zhTriangle $true)
+  Send-KeyCombo @() 0x1B
+  [void](Wait-MenuItem $proc.Id $h $zhTriangle $false)
+  if (-not [T8]::IsWindowVisible($h)) { throw "FAIL 4e: Esc on the open shape menu hid the canvas" }
+
+  # left half: one click re-uses the current shape, no popup
+  Click-Chip $h "mPen"
+  Click-Chip $h "mShape"
+  Assert-ShapeChip $h $zhTriangle "4e"
+  [void](Wait-MenuItem $proc.Id $h $zhTriangle $false)
+  [void][T8]::SetCursorPos($cx, $cy)
+  Write-Host "OK 4e: shape menu opens/closes, item click picks the shape, Esc after menu hides canvas, Esc on menu closes menu only, chip re-uses shape"
+
+  # 4f: shape style / text / marker tools, real mouse + keyboard. The headless regression checks what they draw; here the
+  #     input path is what matters: the popup's style chip switches the style, a canvas click opens the text box with the
+  #     keyboard in it, typed keys + Enter land, Esc cancels without hiding the canvas, marker clicks land and undo removes one.
+  #     (clear twice: the first press clears strokes, the second clears image elements)
+  Press $h "btnClear"; Start-Sleep -Milliseconds 300
+  Press $h "btnClear"; Start-Sleep -Milliseconds 300
+  [void][T8]::SetForegroundWindow($h); Start-Sleep -Milliseconds 250
+
+  # 4f-1 style: "filled" chip in the popup (a chip click keeps the menu open), Esc closes the menu, Ctrl+0 + drag = filled ellipse
+  [void][T8]::SetCursorPos($cx, $cy); Start-Sleep -Milliseconds 500
+  Open-ShapeMenu $h $cx $cy
+  Click-Element (Wait-PopupElement $proc.Id @($h) $zhFilled $radio $true) $cx $cy
+  [void](Wait-PopupElement $proc.Id @($h) $zhTriangle $menuItem $true)
+  Send-KeyCombo @() 0x1B
+  [void](Wait-PopupElement $proc.Id @($h) $zhTriangle $menuItem $false)
+  if (-not [T8]::IsWindowVisible($h)) { throw "FAIL 4f-1: Esc on the open shape menu hid the canvas" }
+  Send-KeyCombo @(0x11) 0x30  # Ctrl+0 -> ellipse
+  Drag ($cx - 80) ($cy - 40) ($cx + 80) ($cy + 40) $false
+  $filledInk = Count-NonWhite (Save-Latest $h)
+  if ($filledInk -lt $eb.Hits * 3) { throw "FAIL 4f-1: ellipse not filled ($filledInk sampled ink vs outline circle $($eb.Hits))" }
+
+  # 4f-2 text: menu item -> chip says text -> canvas click -> the text box holds the keyboard -> type -> Enter lands;
+  #            a second entry cancelled with Esc lands nothing and leaves the canvas up
+  Press $h "btnClear"; Start-Sleep -Milliseconds 300
+  Press $h "btnClear"; Start-Sleep -Milliseconds 300
+  Open-ShapeMenu $h $cx $cy
+  Click-Element (Wait-PopupElement $proc.Id @($h) $zhText $menuItem $true) $cx $cy
+  [void](Wait-PopupElement $proc.Id @($h) $zhText $menuItem $false)
+  Assert-ShapeChip $h $zhText "4f-2"
+  Click-At ($cx - 150) ($cy - 30)
+  $box = El $h "textEntry"
+  if (-not $box.Current.HasKeyboardFocus) { throw "FAIL 4f-2: text box did not take the keyboard focus" }
+  [System.Windows.Forms.SendKeys]::SendWait("Hello 123")
+  Send-KeyCombo @() 0x0D  # Enter
+  $boxOpen = $true
+  try { [void](El $h "textEntry") } catch { $boxOpen = $false }
+  $textInk = Count-NonWhite (Save-Latest $h)
+  if ($boxOpen) { throw "FAIL 4f-2: text box still open after Enter" }
+  if ($textInk -lt 40) { throw "FAIL 4f-2: typed text not landed (ink=$textInk)" }
+
+  Click-At ($cx - 150) ($cy + 60)
+  [void](El $h "textEntry")
+  [System.Windows.Forms.SendKeys]::SendWait("cancel me")
+  Send-KeyCombo @() 0x1B  # Esc inside the text box cancels the entry only
+  $boxOpen = $true
+  try { [void](El $h "textEntry") } catch { $boxOpen = $false }
+  $canvasUp = [T8]::IsWindowVisible($h)
+  if ($boxOpen -or -not $canvasUp) { throw "FAIL 4f-2: Esc in the text box (box open=$boxOpen, canvas visible=$canvasUp)" }
+  $afterEscInk = Count-NonWhite (Save-Latest $h)
+  if ($afterEscInk -gt $textInk + 30) { throw "FAIL 4f-2: cancelled text landed ($textInk -> $afterEscInk)" }
+
+  # 4f-3 markers: three clicks -> three numbered markers; undo removes one
+  Press $h "btnClear"; Start-Sleep -Milliseconds 300
+  Press $h "btnClear"; Start-Sleep -Milliseconds 300
+  Open-ShapeMenu $h $cx $cy
+  Click-Element (Wait-PopupElement $proc.Id @($h) $zhNumber $menuItem $true) $cx $cy
+  [void](Wait-PopupElement $proc.Id @($h) $zhNumber $menuItem $false)
+  Assert-ShapeChip $h $zhNumber "4f-3"
+  Click-At ($cx - 120) $cy
+  Click-At $cx $cy
+  Click-At ($cx + 120) $cy
+  $markInk = Count-NonWhite (Save-Latest $h)
+  if ($markInk -lt 60) { throw "FAIL 4f-3: markers not landed (ink=$markInk)" }
+  Press $h "btnUndo"; Start-Sleep -Milliseconds 450
+  $markUndoInk = Count-NonWhite (Save-Latest $h)
+  if ($markUndoInk -ge $markInk - 15 -or $markUndoInk -le 20) { throw "FAIL 4f-3: undo did not remove one marker ($markInk -> $markUndoInk)" }
+
+  # style back to outline, canvas clear, pen active
+  Open-ShapeMenu $h $cx $cy
+  Click-Element (Wait-PopupElement $proc.Id @($h) $zhOutline $radio $true) $cx $cy
+  Send-KeyCombo @() 0x1B
+  [void](Wait-PopupElement $proc.Id @($h) $zhTriangle $menuItem $false)
+  Press $h "btnClear"; Start-Sleep -Milliseconds 300
+  Press $h "btnClear"; Start-Sleep -Milliseconds 300
+  Click-Chip $h "mPen"
+  [void][T8]::SetCursorPos($cx, $cy)
+  Write-Host "OK 4f: style chip fills an ellipse ($($eb.Hits) -> $filledInk sampled ink), text typed+Enter lands (ink=$textInk) and Esc cancels, 3 markers land ($markInk), undo removes one ($markUndoInk)"
 }
 
 # --- 5. Real OLE Drag & Drop of an image file onto canvas
@@ -481,7 +705,7 @@ $toolTitle = [string][char]0x6377 + [char]0x753B + " " + [char]0x6279 + [char]0x
 Press $h "btnAnnotate"
 $ah = Wait-Hwnd $proc.Id $annoTitle $true
 $th = Wait-Hwnd $proc.Id $toolTitle $true
-foreach ($id in @("btnAnnoMode","btnAnnoPen","btnAnnoMarker","btnAnnoErase","btnAnnoUndo","btnAnnoRedo","btnAnnoClear","btnAnnoShot","btnAnnoExit")) {
+foreach ($id in @("btnAnnoMode","btnAnnoPen","btnAnnoMarker","btnAnnoErase","btnAnnoShape","btnAnnoShapeMenu","btnAnnoUndo","btnAnnoRedo","btnAnnoClear","btnAnnoShot","btnAnnoExit")) {
   [void](El $th $id)
 }
 if (-not $locked) {
@@ -507,12 +731,38 @@ if (-not $locked) {
   $drawnBlue2 = Count-ScreenBlue 220 490 460 70
   if ($drawnBlue2 -le $baseBlue2 + 40) { throw "FAIL 7: erase->pen switch failed to draw ($baseBlue2 -> $drawnBlue2)" }
 
+  # Shape tool: the toolbar's caret opens the shared shape menu (a popup window), pick the arrow, drag on screen -> arrow;
+  # Esc on the open menu closes only the menu. (zhArrow / menuItem / popup helpers are the top-level ones from step 4.)
+  $caretA = (El $th "btnAnnoShapeMenu").Current.BoundingRectangle
+  Click-At-Move ([int]($caretA.X + $caretA.Width / 2)) ([int]($caretA.Y + $caretA.Height / 2)) 220 700
+  Click-Element (Wait-PopupElement $proc.Id @($th, $ah, $h) $zhArrow $menuItem $true) 220 700
+  [void](Wait-PopupElement $proc.Id @($th, $ah, $h) $zhArrow $menuItem $false)
+  if ((El $th "btnAnnoShape").Current.Name -ne $zhArrow) { throw "FAIL 7: annotate shape button does not show the picked shape" }
+  $baseBlue3 = Count-ScreenBlue 220 590 460 70
+  Drag 250 625 650 655 $false
+  $drawnBlue3 = Count-ScreenBlue 220 590 460 70
+  if ($drawnBlue3 -le $baseBlue3 + 40) { throw "FAIL 7: annotate arrow not rendered on screen ($baseBlue3 -> $drawnBlue3)" }
+  Press $th "btnAnnoUndo"; Start-Sleep -Milliseconds 400
+  $undoneBlue3 = Count-ScreenBlue 220 590 460 70
+  if ($undoneBlue3 -gt $baseBlue3 + 15) { throw "FAIL 7: annotate arrow undo failed ($drawnBlue3 -> $undoneBlue3 vs base $baseBlue3)" }
+  Press $th "btnAnnoRedo"; Start-Sleep -Milliseconds 400
+  $redoneBlue3 = Count-ScreenBlue 220 590 460 70
+  if ($redoneBlue3 -le $baseBlue3 + 40) { throw "FAIL 7: annotate arrow redo failed ($redoneBlue3 vs base $baseBlue3)" }
+
+  $caretA = (El $th "btnAnnoShapeMenu").Current.BoundingRectangle
+  Click-At-Move ([int]($caretA.X + $caretA.Width / 2)) ([int]($caretA.Y + $caretA.Height / 2)) 220 700
+  [void](Wait-PopupElement $proc.Id @($th, $ah, $h) $zhArrow $menuItem $true)
+  Send-KeyCombo @() 0x1B  # Esc on the open menu: closes the menu only
+  [void](Wait-PopupElement $proc.Id @($th, $ah, $h) $zhArrow $menuItem $false)
+  if (-not [T8]::IsWindowVisible($ah)) { throw "FAIL 7: Esc on the open annotate shape menu exited the layer" }
+  Press $th "btnAnnoPen"; Start-Sleep -Milliseconds 250
+
   # Focus toolbar and press Esc -> both toolbar and overlay must close
   [void][T8]::SetForegroundWindow($th); Start-Sleep -Milliseconds 250
   Send-KeyCombo @() 0x1B  # Esc
   [void](Wait-Hwnd $proc.Id $annoTitle $false)
   [void](Wait-Hwnd $proc.Id $toolTitle $false)
-  Write-Host "OK 7: AnnotateWindow draw->undo->redo ($baseBlue->$drawnBlue->$undoneBlue->$redoneBlue), erase->pen draw ($baseBlue2->$drawnBlue2), toolbar Esc exits both"
+  Write-Host "OK 7: AnnotateWindow draw->undo->redo ($baseBlue->$drawnBlue->$undoneBlue->$redoneBlue), erase->pen draw ($baseBlue2->$drawnBlue2), shape menu->arrow->undo/redo ($baseBlue3->$drawnBlue3->$undoneBlue3->$redoneBlue3), toolbar Esc exits both"
 } else {
   Press $th "btnAnnoExit"
   [void](Wait-Hwnd $proc.Id $annoTitle $false)
@@ -578,4 +828,4 @@ if (-not $locked) {
 }
 
 Stop-App
-Write-Host "ALL PASS (t8 v0.4.0)"
+Write-Host "ALL PASS (t8 v0.4.0 features)"

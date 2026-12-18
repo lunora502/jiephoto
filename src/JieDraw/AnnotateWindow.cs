@@ -31,9 +31,10 @@ public sealed class AnnotateWindow : Window
 
     private static AnnotateWindow? _active;
 
-    private enum AnnoTool { Pen, Marker, Erase }
+    private enum AnnoTool { Pen, Marker, Erase, Shape }
 
     private InkCanvas _ink = null!;
+    private Path _preview = null!;   // 图形拖拽的实时预览
     private Window _toolbar = null!;
     private TextBlock _tbStatus = null!;
     private Button _btnMode = null!;
@@ -41,6 +42,8 @@ public sealed class AnnotateWindow : Window
     private Button _btnPen = null!;
     private Button _btnMarker = null!;
     private Button _btnErase = null!;
+    private Button _btnShape = null!;
+    private ShapeMenu? _shapeMenu;
     private Button _btnUndo = null!;
     private Button _btnRedo = null!;
     private IntPtr _hwnd;
@@ -51,6 +54,9 @@ public sealed class AnnotateWindow : Window
     private int _penSize = 5;
     private Color _penColor = Color.FromRgb(90, 156, 248); // 与图标同源的亮蓝
     private AnnoTool _tool = AnnoTool.Pen;
+    private ShapeKind _shapeKind = ShapeKind.None;         // 图形工具的当前图形（未选过 = 矩形）
+    private bool _shapeDrawing;
+    private Point _shapeStart;
 
     // 稳定态快照撤销/重做栈（支持笔迹、橡皮擦除、清空全链路撤销/重做）
     private readonly Stack<StrokeCollection> _undoStack = new();
@@ -104,7 +110,25 @@ public sealed class AnnotateWindow : Window
         _ink = new InkCanvas { Background = new SolidColorBrush(Color.FromArgb(1, 0, 0, 0)) };
         _ink.Strokes.StrokesChanged += OnStrokesChanged;
         ApplyAnnoPen();
-        Content = _ink;
+
+        _preview = new Path
+        {
+            IsHitTestVisible = false, // 盖在墨迹层之上，只管显示
+            Visibility = Visibility.Collapsed,
+            StrokeStartLineCap = PenLineCap.Round,
+            StrokeEndLineCap = PenLineCap.Round,
+            StrokeLineJoin = PenLineJoin.Round
+        };
+        var grid = new Grid();
+        grid.Children.Add(_ink);
+        grid.Children.Add(_preview);
+        Content = grid;
+
+        // 图形工具：EditingMode=None 时内建墨迹处理让位，拖拽全部走预览事件
+        _ink.PreviewMouseLeftButtonDown += Ink_PreviewMouseLeftButtonDown;
+        _ink.PreviewMouseMove += Ink_PreviewMouseMove;
+        _ink.PreviewMouseLeftButtonUp += Ink_PreviewMouseLeftButtonUp;
+        _ink.LostMouseCapture += Ink_LostMouseCapture;
 
         PreviewKeyDown += HandleKeyDown;
         SourceInitialized += (_, _) =>
@@ -126,7 +150,9 @@ public sealed class AnnotateWindow : Window
     {
         if (e.Key == Key.Escape)
         {
-            Exit();
+            if (_shapeMenu is { IsOpen: true }) _shapeMenu.IsOpen = false; // 菜单打开时 Esc 只关菜单
+            else if (_shapeDrawing) CancelShapeDrag();                      // 拖拽中 Esc 只取消这一笔
+            else Exit();
             e.Handled = true;
         }
         else if (e.Key == Key.Z && Keyboard.Modifiers == ModifierKeys.Control)
@@ -179,13 +205,21 @@ public sealed class AnnotateWindow : Window
     private void SetTool(AnnoTool tool, string? flashMsg = null)
     {
         _tool = tool;
+        CancelShapeDrag();
         if (tool == AnnoTool.Erase)
         {
+            _ink.Cursor = null;
             _ink.EditingMode = InkCanvasEditingMode.EraseByPoint;
             _ink.EraserShape = new RectangleStylusShape(_penSize * 4, _penSize * 4);
         }
+        else if (tool == AnnoTool.Shape)
+        {
+            _ink.EditingMode = InkCanvasEditingMode.None; // 内建墨迹处理让位，鼠标事件全部交给图形拖拽
+            _ink.Cursor = Cursors.Cross;
+        }
         else
         {
+            _ink.Cursor = null;
             _ink.EditingMode = InkCanvasEditingMode.Ink;
             ApplyAnnoPen();
         }
@@ -195,11 +229,149 @@ public sealed class AnnotateWindow : Window
             {
                 AnnoTool.Marker => _btnMarker,
                 AnnoTool.Erase => _btnErase,
+                AnnoTool.Shape => _btnShape,
                 _ => _btnPen
             };
             Highlight(_toolButtons, activeBtn);
         }
         if (!string.IsNullOrEmpty(flashMsg)) Flash(flashMsg);
+    }
+
+    // ---------- 图形工具（与主画板共用 ShapeCatalog / ShapeStrokeBuilder / 图形菜单） ----------
+
+    /// <summary>选用一种图形并进入图形态；颜色、粗细沿用工具条左侧的当前选择。</summary>
+    internal void PickShape(string tag)
+    {
+        var def = ShapeCatalog.Find(tag);
+        if (def is null) return;
+        _shapeKind = def.Kind;
+        if (_btnShape is not null) _btnShape.Content = def.Name; // 按钮左半显示当前图形名（工具条未建时为空，如无窗口回归）
+        SetTool(AnnoTool.Shape, def.Hint);
+    }
+
+    /// <summary>当前图形种类（非图形态时为 None）。</summary>
+    internal ShapeKind CurrentShape => _tool == AnnoTool.Shape ? _shapeKind : ShapeKind.None;
+
+    /// <summary>画布本体（无窗口回归用：批注层窗口不能在有人用电脑时显示，逻辑在不显示的实例上验证）。</summary>
+    internal InkCanvas Ink => _ink;
+
+    internal bool ShapeDrawing => _shapeDrawing;
+
+    /// <summary>图形菜单条目（首次调用时创建；无窗口回归用，不打开菜单）。</summary>
+    internal IReadOnlyList<object> ShapeMenuItems => EnsureShapeMenu().Items.Cast<object>().ToList();
+
+    private ShapeMenu EnsureShapeMenu()
+    {
+        if (_shapeMenu is not null) return _shapeMenu;
+        var menu = ShapeMenuFactory.Create(this, PickShape, Footer());
+        menu.Closed += ShapeMenu_Closed;
+        return _shapeMenu = menu;
+    }
+
+    /// <summary>打开图形菜单时活动的那个窗口（工具条或批注层）；菜单关闭后把键盘焦点还给它。</summary>
+    private Window? _shapeMenuOwner;
+
+    /// <summary>菜单是独立弹出窗口，键盘焦点在它那里。关闭后若焦点没有自己回来，Esc / Ctrl+Z 就会失灵——
+    /// 等弹出窗口销毁之后（Background 优先级）再检查并补一次焦点。焦点已被别的程序拿走、或批注层正在退出时不动。</summary>
+    private void ShapeMenu_Closed(object? sender, RoutedEventArgs e)
+    {
+        var owner = _shapeMenuOwner;
+        Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+        {
+            if (!IsLoaded || owner is null || !owner.IsVisible || !owner.IsActive) return;
+            var focused = Keyboard.FocusedElement as Visual;
+            if (focused is not null
+                && ReferenceEquals(PresentationSource.FromVisual(focused), PresentationSource.FromVisual(owner)))
+                return; // WPF 已经把焦点还回来了
+            try { owner.Focus(); } catch { }
+        }));
+    }
+
+    private static UIElement Footer()
+    {
+        var panel = new StackPanel();
+        panel.Children.Add(new Border { Height = 1, Background = ShapeMenuFactory.LineBrush, Margin = new Thickness(8, 5, 8, 4) });
+        panel.Children.Add(ShapeMenuFactory.CreateHint());
+        return panel;
+    }
+
+    private void OpenShapeMenu(FrameworkElement target)
+    {
+        var menu = EnsureShapeMenu();
+        menu.PlacementTarget = _btnShape ?? target; // 左缘对齐「图形」按钮整体，而不是小小的 ▾
+        _shapeMenuOwner = _toolbar is { IsActive: true } ? _toolbar : this;
+        foreach (var item in menu.Items.OfType<MenuItem>())
+            item.IsChecked = Equals(item.Tag, ShapeCatalog.TagOf(_shapeKind == ShapeKind.None ? ShapeCatalog.DefaultKind : _shapeKind));
+        if (!menu.IsOpen) menu.IsOpen = true;
+    }
+
+    private void Ink_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (_tool != AnnoTool.Shape) return;
+        e.Handled = true;
+        BeginShapeDrag(e.GetPosition(_ink));
+    }
+
+    /// <summary>图形拖拽开始（鼠标按下）。与鼠标事件分开，无窗口回归可以直接调它。</summary>
+    private void BeginShapeDrag(Point p)
+    {
+        _shapeStart = p;
+        _shapeDrawing = true;
+        _ink.CaptureMouse();
+        UpdateShapePreview(p, p);
+        _preview.Visibility = Visibility.Visible;
+    }
+
+    private void Ink_PreviewMouseMove(object sender, MouseEventArgs e)
+    {
+        if (!_shapeDrawing) return;
+        UpdateShapePreview(_shapeStart, e.GetPosition(_ink));
+    }
+
+    private void Ink_PreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (!_shapeDrawing) return;
+        _shapeDrawing = false;
+        _ink.ReleaseMouseCapture();
+        _preview.Visibility = Visibility.Collapsed;
+        CommitShapeDrag(_shapeStart, e.GetPosition(_ink), Keyboard.Modifiers.HasFlag(ModifierKeys.Shift));
+    }
+
+    /// <summary>拖拽中取消：预览收起、鼠标捕获释放，什么都不落笔。</summary>
+    internal void CancelShapeDrag()
+    {
+        _shapeDrawing = false;
+        _preview.Visibility = Visibility.Collapsed;
+        if (_ink.IsMouseCaptured) _ink.ReleaseMouseCapture();
+    }
+
+    /// <summary>拖拽中鼠标捕获被拿走（Alt+Tab、系统弹窗等）后不会再收到松开事件：直接收掉预览，别在屏幕上留一个幽灵图形。
+    /// 正常松开时是先清 _shapeDrawing 再 ReleaseMouseCapture，所以正常流程不会走到这里。</summary>
+    private void Ink_LostMouseCapture(object sender, MouseEventArgs e)
+    {
+        if (_shapeDrawing) CancelShapeDrag();
+    }
+
+    /// <summary>图形拖拽结束：落成一笔原生墨迹，与手绘走同一条撤销 / 擦除 / 整屏截图链路。拖得太小（误触）不落笔。</summary>
+    internal bool CommitShapeDrag(Point start, Point end, bool shift)
+    {
+        if (_tool != AnnoTool.Shape) return false;
+        var kind = _shapeKind == ShapeKind.None ? ShapeCatalog.DefaultKind : _shapeKind;
+        var stroke = ShapeStrokeBuilder.BuildStroke(kind, start, end, _penColor, _penSize, shift);
+        if (stroke is null) return false;
+
+        CommitBurst(); // 之前手绘的一串先结算，让这一笔图形单独成为一个撤销单元（之后由静默期合并机制入栈）
+        _ink.Strokes.Add(stroke);
+        return true;
+    }
+
+    private void UpdateShapePreview(Point start, Point current)
+    {
+        var kind = _shapeKind == ShapeKind.None ? ShapeCatalog.DefaultKind : _shapeKind;
+        var shift = Keyboard.Modifiers.HasFlag(ModifierKeys.Shift);
+        _preview.Stroke = new SolidColorBrush(_penColor);
+        _preview.StrokeThickness = _penSize;
+        _preview.Data = ShapeStrokeBuilder.BuildPreviewGeometry(kind, start, current, _penSize, shift);
     }
 
     // ---------- 撤销 / 重做（稳定态基线快照栈） ----------
@@ -381,12 +553,23 @@ public sealed class AnnotateWindow : Window
         AutomationProperties.SetAutomationId(_btnPen, "btnAnnoPen");
         AutomationProperties.SetAutomationId(_btnMarker, "btnAnnoMarker");
         AutomationProperties.SetAutomationId(_btnErase, "btnAnnoErase");
-        _toolButtons = new[] { _btnPen, _btnMarker, _btnErase };
+
+        // 图形：与主画板同一个目录（9 种拖拽图形）。左半 = 用当前图形，右半 ▾ = 换图形
+        _btnShape = MakeTextButton("图形", "图形：在屏幕上拖拽绘制，颜色和粗细沿用左侧选择（按住 Shift 约束角度 / 比例）",
+            (_, _) => PickShape(ShapeCatalog.TagOf(_shapeKind == ShapeKind.None ? ShapeCatalog.DefaultKind : _shapeKind)));
+        var btnShapeMenu = MakeGlyphButton("\uE70D", "选择图形…", null);
+        btnShapeMenu.Click += (_, _) => OpenShapeMenu(btnShapeMenu);
+        AutomationProperties.SetAutomationId(_btnShape, "btnAnnoShape");
+        AutomationProperties.SetAutomationId(btnShapeMenu, "btnAnnoShapeMenu");
+
+        _toolButtons = new[] { _btnPen, _btnMarker, _btnErase, _btnShape };
         Highlight(_toolButtons, _btnPen);
 
         panel.Children.Add(_btnPen);
         panel.Children.Add(_btnMarker);
         panel.Children.Add(_btnErase);
+        panel.Children.Add(_btnShape);
+        panel.Children.Add(btnShapeMenu);
 
         _btnUndo = MakeGlyphButton("\uE7A7", "撤销 (Ctrl+Z)", (_, _) => Undo());
         _btnRedo = MakeGlyphButton("\uE7A6", "重做 (Ctrl+Y)", (_, _) => Redo());
@@ -443,7 +626,7 @@ public sealed class AnnotateWindow : Window
         Margin = new Thickness(7, 0, 7, 0)
     };
 
-    private Button MakeGlyphButton(string glyph, string tooltip, RoutedEventHandler onClick)
+    private Button MakeGlyphButton(string glyph, string tooltip, RoutedEventHandler? onClick)
     {
         var b = new Button
         {
@@ -458,7 +641,7 @@ public sealed class AnnotateWindow : Window
             Focusable = false,
             ToolTip = tooltip
         };
-        b.Click += onClick;
+        if (onClick is not null) b.Click += onClick;
         return b;
     }
 
@@ -497,6 +680,7 @@ public sealed class AnnotateWindow : Window
 
     private void Flash(string msg)
     {
+        if (_tbStatus is null) return; // 工具条尚未创建（无窗口回归在不显示的实例上调逻辑）
         _tbStatus.Text = msg;
         _statusTimer.Stop();
         _statusTimer.Start();
@@ -570,6 +754,7 @@ public sealed class AnnotateWindow : Window
 
     private void CloseToolbar()
     {
+        if (_shapeMenu is { IsOpen: true }) { try { _shapeMenu.IsOpen = false; } catch { } } // 菜单是独立弹出窗，得先收掉
         try { _toolbar?.Close(); } catch { }
     }
 }

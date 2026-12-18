@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- 无窗口回归：直接引用 JieDraw 工程，经 InternalsVisibleTo 调用内部实现。
+       不弹窗（画板窗口在屏幕外、不激活）、不注入输入、不碰剪贴板；
+       设置/草稿/日志重定向到临时目录。零包依赖，离线可构建。运行入口：test\headless-test.ps1 -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\JieDraw\JieDraw.csproj" />
+  </ItemGroup>
+
+</Project>

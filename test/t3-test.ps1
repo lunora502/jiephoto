@@ -175,11 +175,17 @@ Write-Host "OK 5: annotate layer + toolbar closed"
 # --- 6. installer script (temp target, no shortcuts)
 $instTarget = Join-Path $env:TEMP ("JieDraw-inst-" + [guid]::NewGuid().ToString("N").Substring(0, 6))
 $runPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+# Windows PowerShell 5.1 reads BOM-less UTF-8 .ps1 as ANSI: a non-ASCII byte would garble the shortcut names
+foreach ($s in @("install.ps1", "uninstall.ps1")) {
+  $bytes = [System.IO.File]::ReadAllBytes("$PSScriptRoot\..\installer\$s")
+  if (@($bytes | Where-Object { $_ -gt 127 }).Count -gt 0) { throw "FAIL 6: installer\$s must stay ASCII-only" }
+}
 powershell -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot\..\installer\install.ps1" -Target $instTarget -NoShortcuts -AutoStart | Out-Null
 if (-not (Test-Path (Join-Path $instTarget "JieDraw.exe"))) { throw "FAIL 6: installer did not copy exe" }
+if (-not (Test-Path (Join-Path $instTarget "JieDrawWake.exe"))) { throw "FAIL 6: installer did not copy the wake helper" }
 $run = Get-ItemProperty $runPath -ErrorAction SilentlyContinue
 if (-not $run.JieDraw) { throw "FAIL 6: installer did not register autostart" }
-Write-Host "OK 6a: installer copied files + registered autostart"
+Write-Host "OK 6a: installer copied files (incl. wake helper) + registered autostart; scripts ASCII-only"
 powershell -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot\..\installer\uninstall.ps1" -Target $instTarget | Out-Null
 if (Test-Path (Join-Path $instTarget "JieDraw.exe")) { throw "FAIL 6: uninstall left files" }
 $run2 = Get-ItemProperty $runPath -ErrorAction SilentlyContinue
